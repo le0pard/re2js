@@ -496,3 +496,37 @@ describe('class set syntax of the v flag', () => {
     }
   )
 })
+
+describe('long patterns', () => {
+  // The translation reads the pattern once and only appends to its result. Each of these would
+  // run for minutes, far past the test timeout, if a construct made it copy the result again.
+  const count = 100000
+
+  it.each([
+    ['a "-" before \\s in a class', ['[', 'a-\\s', ']'], ['[', `a\\-${SPACE}`, ']']],
+    ['a "-" after \\S in a class', ['[', '\\S-a', ']'], ['[', `${NOT_SPACE}\\-a`, ']']],
+    ['\\s', ['', '\\s', ''], ['', `[${SPACE}]`, '']],
+    ['surrogate pair escapes', ['', '\\uD83D\\uDE00', ''], ['', '\\x{1F600}', '']],
+    ['empty classes', ['', '[][^]', ''], ['', '[^\\x00-\\x{10FFFF}][\\x00-\\x{10FFFF}]', '']],
+    ['\\k without a named group', ['', '\\k<a>', ''], ['', 'k<a>', '']]
+  ])('%s, many times', (_name, [start, piece, end], [wantStart, wantPiece, wantEnd]) => {
+    const translated = TranslateRegExpString.translate(start + piece.repeat(count) + end)
+    expect(translated === wantStart + wantPiece.repeat(count) + wantEnd).toBe(true)
+  })
+
+  it('"." of a RegExp, many times', () => {
+    const translated = TranslateRegExpString.translate(new RegExp('.'.repeat(count)))
+    expect(translated === DOT.repeat(count)).toBe(true)
+  })
+
+  // As a string: JavaScript engines limit how deep the groups of a RegExp can nest
+  it('nested groups, many times', () => {
+    const source = '(?s:'.repeat(count) + '.' + ')'.repeat(count)
+    expect(TranslateRegExpString.translate(source) === source).toBe(true)
+  })
+
+  it('reports a named backreference among many', () => {
+    const source = '\\k<a>'.repeat(count) + '(?<a>x)'
+    expect(() => TranslateRegExpString.translate(source)).toThrow(RE2JSSyntaxException)
+  })
+})

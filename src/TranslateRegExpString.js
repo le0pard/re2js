@@ -122,8 +122,6 @@ class TranslateRegExpString {
 
     let inCharClass = false
     let classStart = 0
-    // Where |result| ended after an unescaped "-" of a class was added to it
-    let classDashEnd = -1
     // The value of dotAll outside each group that is open
     const dotAllOutside = []
     let hasNamedGroup = false
@@ -267,10 +265,8 @@ class TranslateRegExpString {
               if (inCharClass) {
                 // The members join the class. In JS a "-" beside a class escape is a literal,
                 // which has to be said here: the members start and end with a code point, and
-                // RE2 would read "a-" before it or "-a" after it as a range.
-                if (classDashEnd === result.length) {
-                  result = result.substring(0, result.length - 1) + '\\-'
-                }
+                // RE2 would read "a-" before it or "-a" after it as a range. The "-" before
+                // it is escaped where it is read, below.
                 result += members
                 i += 2
                 if (data[i] === '-' && !unicodeSets) {
@@ -372,6 +368,17 @@ class TranslateRegExpString {
         // With the v flag a class can hold other classes, and subtract (--) or intersect (&&)
         // them. RE2 has none of that, and reads the same text as a class of other characters.
         throw new RE2JSSyntaxException(ERR_CLASS_SET, data.substring(classStart))
+      } else if (
+        inCharClass &&
+        ch === '-' &&
+        data[i + 1] === '\\' &&
+        (data[i + 2] === 's' || data[i + 2] === 'S')
+      ) {
+        // The literal "-" before a \s or \S of a class (see where they are translated)
+        result += '\\-'
+        i += 1
+        changed = true
+        continue
       } else if (ch === '[') {
         // JS's empty class [] matches nothing and [^] any character. RE2 has no empty class: to
         // it a ] right after [ or [^ is a member, so both would start a longer class.
@@ -413,7 +420,6 @@ class TranslateRegExpString {
       let symSize = Utils.charCount(cp)
       result += data.substring(i, i + symSize)
       i += symSize
-      if (inCharClass && ch === '-') classDashEnd = result.length
     }
 
     if (hasNamedGroup && namedBackreference !== null) {
