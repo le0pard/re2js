@@ -109,6 +109,15 @@ const JS_ATOMS = ['a', 'b', 'ab', 'x', 'é', '本', '😀', '-', ' ', '\\n', '\\
 JS_ATOMS.push('[a-c]', '[😀é]', '\\w', '\\W', '\\d', '\\D', '\\s', '\\S', '\\b', '\\B', '^', '$')
 JS_ATOMS.push('\\p{L}', '\\P{L}', '\\p{Lu}', '\\x41', '\\u0042', '\\u{1F600}', '\\0', '\\cJ', '\\/')
 JS_ATOMS.push('\\.', '[\\b]', '[^]', '[]', '(?:)')
+// What translateRegExp rewrites to keep the JavaScript meaning: white space, a surrogate pair
+JS_ATOMS.push(
+  '[\\s,]',
+  '[^\\s]',
+  '[\\S]',
+  '[^a\\S]',
+  '\\uD83D\\uDE00',
+  '[\\uD83D\\uDE00-\\uD83D\\uDE4F]'
+)
 const JS_LOOKBEHINDS = [
   '(?<=a)',
   '(?<!a)',
@@ -145,14 +154,18 @@ export const makeJsPattern = (random) => {
   return sequence(0)
 }
 
-// Inputs without the characters JavaScript and RE2 classify differently: \r, \v and the other
-// line terminators and spaces (".", "^", "$" and \s), and the Kelvin sign and long s (\w and \b
-// under the i flag)
+// Inputs without the characters JavaScript and RE2 classify differently: the Kelvin sign and long
+// s (\w and \b under the i flag). The white space that only JavaScript's \s matches is here, as
+// translateRegExp rewrites \s.
 const JS_TEXT_PIECES = ['a', 'b', 'ab', 'x', 'A', 'B', 'é', 'É', '本', '😀', ' ', '-', '\n', '\t']
-JS_TEXT_PIECES.push('1', '2', '/', '\0')
+JS_TEXT_PIECES.push('1', '2', '/', '\0', '\v', '\xa0', '\u{3000}', '\u{feff}')
+// The line terminators that only JavaScript has: translateRegExp rewrites "." for them, but with
+// the m flag "^" and "$" still differ there
+const JS_LINE_TERMINATORS = ['\r', '\r\n', '\u{2028}', '\u{2029}']
 
-export const makeJsText = (random) => {
+export const makeJsText = (random, { lineTerminators = false } = {}) => {
+  const pieces = lineTerminators ? [...JS_TEXT_PIECES, ...JS_LINE_TERMINATORS] : JS_TEXT_PIECES
   let s = ''
-  for (let n = random.int(12); n > 0; n--) s += random.pick(JS_TEXT_PIECES)
+  for (let n = random.int(12); n > 0; n--) s += random.pick(pieces)
   return s
 }

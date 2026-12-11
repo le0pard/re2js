@@ -661,7 +661,7 @@ console.log(RE2JS.compile('(a+b?)').programSize()) // Outputs: 8
 
 ### Translating Regular Expressions
 
-The `translateRegExp()` method preprocesses a given regular expression string or native RegExp object to ensure compatibility with RE2JS. It applies necessary transformations, such as escaping special characters, adjusting Unicode sequences, converting named capture groups, and mapping native execution flags
+RE2 and JavaScript write some things differently, and each has features the other lacks. The `translateRegExp()` method rewrites the parts of a JavaScript regular expression (a source string or a native `RegExp` object) that RE2 writes in another way. It does not turn any JavaScript regular expression into an RE2 one: what RE2 cannot do is still rejected, and a few constructs still behave as they do in RE2 (both are listed below).
 
 ```js
 import { RE2JS } from 're2js'
@@ -684,6 +684,39 @@ re.test('FOO') // true
 
 RE2JS.translateRegExp(/bar/giy) // '(?i)bar'
 ```
+
+What it rewrites:
+
+| JavaScript | Translated to | Reason |
+| --- | --- | --- |
+| `(?<name>x)` | `(?P<name>x)` | RE2's syntax for a named group |
+| `\u0041`, `\u{1F600}`, `\cJ` | `\x{0041}`, `\x{1F600}`, `\x0A` | RE2's syntax for a code point |
+| `\uD83D\uDE00` | `\x{1F600}` | a surrogate pair is one code point, and RE2 matches whole code points |
+| `/` | `\/` | |
+| `[]`, `[^]` | a class that matches nothing, or any character | RE2 has no empty class |
+| `\s`, `\S` | a class of the JavaScript white space, e.g. `[\x{9}-\x{D}\x{20}\x{A0}…]` | RE2's `\s` is only `[\t\n\f\r ]`: it does not match `\v`, a no-break space or the other Unicode spaces |
+| `.` of a `RegExp` without the `s` flag | `[^\n\r\x{2028}\x{2029}]` | RE2's `.` stops only at `\n` |
+| the flags `i`, `m`, `s` of a `RegExp` | a `(?ims)` prefix | the other flags (`g`, `y`, `d`, `u`, `v`) are ignored |
+
+```js
+RE2JS.compile('\\s').test('\u{a0}') // false: RE2's \s does not match a no-break space
+RE2JS.compile(RE2JS.translateRegExp(/\s/)).test('\u{a0}') // true, as /\s/ in JavaScript
+```
+
+A string has no flags, so its `.` is left as it is and means what the flags you compile it with say (`RE2JS.DOTALL`). Pass a `RegExp` object to have `.` translated.
+
+What is rejected with an `RE2JSSyntaxException`, by `translateRegExp()` or by `RE2JS.compile()` of its result:
+
+- backreferences (`\1`, `\k<name>`) and lookaheads (`(?=x)`, `(?!x)`), which RE2 does not have. Lookbehinds need the `RE2JS.LOOKBEHINDS` flag
+- the class set syntax of the `v` flag in a `RegExp`: nested classes, `--`, `&&` and `\q{…}`
+- property names that RE2JS does not know, such as `\p{Script=Greek}` (write `\p{Greek}`)
+
+What still differs from JavaScript after the translation:
+
+- With the `m` flag, `^` and `$` see only `\n` as the end of a line, not `\r`, U+2028 or U+2029 (RE2 has no lookahead to express that). Normalize the line endings of the input instead
+- RE2JS matches whole code points and folds case with the Unicode rules, as a `RegExp` with the `u` flag does. A `RegExp` without it matches UTF-16 code units, so that `/^.$/` does not match `😀` and `/s/i` does not match `ſ`, which RE2JS both does
+- RE2's own escapes keep their RE2 meaning: `\A`, `\z`, `\Q…\E`, `\a` and `[[:alpha:]]` are passed through, while JavaScript reads them as plain characters
+- Matching follows RE2's rules where the two engines pick differently, e.g. `(?:(a)|b)*` on `ab` leaves `a` in the group, where JavaScript leaves it unset
 
 ## Performance and Architecture
 
