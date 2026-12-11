@@ -93,15 +93,23 @@ class RE2JS {
   }
 
   /**
-   * Translates a given regular expression string to ensure compatibility with RE2JS.
+   * Rewrites the parts of a JavaScript regular expression that RE2 writes in another way.
    *
-   * This function preprocesses the input regex string by applying necessary transformations,
-   * such as escaping special characters (e.g., `/`), converting named capture groups to
-   * RE2JS-compatible syntax, and handling Unicode sequences properly. It ensures that the
-   * resulting regex is safe and properly formatted before compilation.
+   * This covers named groups, Unicode and control escapes (a surrogate pair of escapes becomes
+   * one code point), `/`, the empty classes `[]` and `[^]`, and `\s` and `\S`, which become
+   * classes of the JavaScript white space. For a RegExp object the flags `i`, `m` and `s` become
+   * a `(?ims)` prefix, and `.` without the `s` flag becomes a class that also excludes `\r`,
+   * U+2028 and U+2029. A string has no flags: its `.` is left as it is.
    *
-   * @param {string|RegExp} expr - The regular expression string to be translated.
-   * @returns {string} - The transformed regular expression string, ready for compilation.
+   * It does not turn any JavaScript regular expression into an RE2 one. What RE2 cannot do
+   * (backreferences, lookaheads, the class set syntax of the `v` flag) is rejected here or by
+   * `RE2JS.compile()`, and some constructs keep their RE2 meaning, such as `^` and `$` with the
+   * `m` flag, which see only `\n` as the end of a line. The README lists them.
+   *
+   * @param {string|RegExp} expr - The JavaScript regular expression, or its source.
+   * @returns {string} - The regular expression in RE2 syntax, to pass to `RE2JS.compile()`.
+   * @throws {RE2JSSyntaxException} For a named backreference (`\k<name>`), and for the class
+   * set syntax of a RegExp with the `v` flag.
    */
   static translateRegExp(expr) {
     return TranslateRegExpString.translate(expr)

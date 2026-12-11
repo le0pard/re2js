@@ -69,7 +69,9 @@ export const nativeFuzzer = {
   },
 
   generate(random) {
-    return { pattern: makeJsPattern(random), flags: random.pick(FLAGS), text: makeJsText(random) }
+    const pattern = makeJsPattern(random)
+    const flags = random.pick(FLAGS)
+    return { pattern, flags, text: makeJsText(random, { lineTerminators: !flags.includes('m') }) }
   },
 
   async check(c) {

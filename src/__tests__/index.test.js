@@ -95,7 +95,7 @@ describe('.translateRegExp', () => {
     ['\\e\\K\\h', 'eKh'], // e, K, and h are not valid regex escapes in RE2, JS degrades them to literals
 
     // Safely Preserved Valid RE2 Escapes (Whitelist check)
-    ['\\d\\D\\s\\S\\w\\W', '\\d\\D\\s\\S\\w\\W'], // Standard character classes
+    ['\\d\\D\\w\\W', '\\d\\D\\w\\W'], // Character classes that mean the same in JS and RE2
     ['\\n\\r\\t\\a\\f\\v', '\\n\\r\\t\\a\\f\\v'], // Standard control escapes
     ['\\b\\B\\A\\z', '\\b\\B\\A\\z'], // Boundary assertions
     ['\\Q...\\E', '\\Q...\\E'], // Quote meta blocks
