@@ -239,8 +239,10 @@
               <span
                 class="status-tag"
                 class:status-tag__yes={results.matches}
-                class:status-tag__no={!results.matches}>{results.matches ? 'yes' : 'no'}</span
+                class:status-tag__no={!results.matches}
               >
+                {results.matches ? 'yes' : 'no'}
+              </span>
             </td>
           </tr>
           <tr>
@@ -249,8 +251,10 @@
               <span
                 class="status-tag"
                 class:status-tag__yes={results.contains}
-                class:status-tag__no={!results.contains}>{results.contains ? 'yes' : 'no'}</span
+                class:status-tag__no={!results.contains}
               >
+                {results.contains ? 'yes' : 'no'}
+              </span>
             </td>
           </tr>
           <tr>
@@ -259,8 +263,10 @@
               <span
                 class="status-tag"
                 class:status-tag__yes={results.startWith}
-                class:status-tag__no={!results.startWith}>{results.startWith ? 'yes' : 'no'}</span
+                class:status-tag__no={!results.startWith}
               >
+                {results.startWith ? 'yes' : 'no'}
+              </span>
             </td>
           </tr>
           <tr>
