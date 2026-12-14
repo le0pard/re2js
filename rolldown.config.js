@@ -14,7 +14,7 @@ const banner = `/*!
  * @version v${pkg.version}
  * @author ${pkg.author}
  * @homepage ${pkg.homepage}
- * @repository ${pkg.repository}
+ * @repository ${pkg.repository?.url}
  * @license ${pkg.license}
  */`
 
