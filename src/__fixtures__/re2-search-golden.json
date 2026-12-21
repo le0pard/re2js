@@ -1,6 +1,6 @@
 {
   "source": "re2/testing/search_test.cc simple_tests",
-  "engine": "re2 1.27.0",
+  "engine": "re2 1.27.2",
   "cases": [
     {
       "pattern": "a",
