@@ -926,6 +926,11 @@ describe('recorded sizes and heights', () => {
     ['empty alternatives', 'ab|ab|abc||'],
     ['groups, captures and lookbehinds', '(a)(?:(b)|(?<=cd)e)(?<!f)g'],
     ['a regexp pushed again by the groups around it', '(?:(?:(?:a.b)))(?:(?:(c|d.)))((e))'],
+    ['a concatenation that grows through groups', '(?:(?:(?:a.)b.)(c).)d.(?:e.(?:f.(?:g*)))'],
+    [
+      'hoisted concatenations that hold groups and empty regexps',
+      '(?:(?:ab|ac)d)(?:(?:)(?:x(?:)y))(?:(?:(a))b.)'
+    ],
     ['captures and lookbehinds around groups', '((?:(?:ab|a.)))(?<=(?:(?:x.y)))(?<!(?:p|qq))'],
     ['found by fuzzing', 'aa*(?i:a)b|(a)aabAb?(ab)'],
     [
@@ -1104,6 +1109,154 @@ describe('groups around a regexp that is already measured', () => {
     const grouped = (captures) => nest('(?:', nest('(', 'a', ')', captures), ')', 2000)
     expect(() => Parser.parse(grouped(999), RE2Flags.PERL)).not.toThrow()
     expect(() => Parser.parse(grouped(1000), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
+  })
+})
+
+// A group that adds a piece to the concatenation of the group inside it makes the parser build
+// a new, longer concatenation at every level. Go then measures the new one from all of its
+// pieces, every level again: quadratic in the depth, and the depth of non-capturing groups has
+// no limit. Here the new concatenation is measured from the parts it is built from.
+describe('concatenations that grow through nested groups', () => {
+  class CountingMap extends Map {
+    constructor() {
+      super()
+      this.reads = 0
+    }
+
+    get(key) {
+      this.reads++
+      return super.get(key)
+    }
+
+    has(key) {
+      this.reads++
+      return super.has(key)
+    }
+  }
+
+  // The lookups of recorded sizes and heights made while parsing pattern
+  const recordReads = (pattern) => {
+    const parser = new Parser(pattern, RE2Flags.PERL)
+    parser.size = new CountingMap()
+    parser.height = new CountingMap()
+    parser.parseInternal()
+    return parser.size.reads + parser.height.reads
+  }
+  const nest = (open, core, close, depth) => open.repeat(depth) + core + close.repeat(depth)
+  const blocks = (c, n) => `${c}{1000}`.repeat(n) // n * 1000 instructions
+  const TRACKED = 'y{1000}y{1000}' // sizes are recorded from the start; 2000 instructions
+
+  it.each([
+    [
+      'on the right: (?:(?:(?:a.)b.)b.)',
+      (levels) => `${'(?:'.repeat(levels)}a.${'b.)'.repeat(levels)}`
+    ],
+    [
+      'on the left: a.(?:a.(?:a.(?:z)))',
+      (levels) => `${'a.(?:'.repeat(levels)}z${')'.repeat(levels)}`
+    ],
+    [
+      'on both sides: a.(?:a.(?:z)b.)b.',
+      (levels) => `${'a.(?:'.repeat(levels)}z${')b.'.repeat(levels)}`
+    ]
+  ])('costs the same per level however long the concatenation is: %s', (_name, pattern) => {
+    // lookups added by 500 more levels, early and late in the growth
+    const first = recordReads(pattern(1500)) - recordReads(pattern(1000))
+    const later = recordReads(pattern(3000)) - recordReads(pattern(2500))
+    expect(later).toBe(first)
+    // a few lookups per level, not one per piece
+    expect(first).toBeLessThan(500 * 100)
+  })
+
+  it('builds the same regexp as without the groups', () => {
+    const flat = dumpRegexp(Parser.parse(`a.${'b.'.repeat(300)}`, RE2Flags.PERL))
+    const left = `${'(?:'.repeat(300)}a.${'b.)'.repeat(300)}`
+    expect(dumpRegexp(Parser.parse(left, RE2Flags.PERL))).toEqual(flat)
+    const right = `a.${'b.(?:'.repeat(299)}b.${')'.repeat(299)}`
+    expect(dumpRegexp(Parser.parse(right, RE2Flags.PERL))).toEqual(flat)
+  })
+
+  it('adds up the sizes of the parts exactly', () => {
+    // 2000 + (700 + n) * 1000 instructions against a limit of 1,398,101
+    const left = (n) => `${TRACKED}(?:(?:${blocks('x', 700)})${blocks('w', n)})`
+    const right = (n) => `${TRACKED}${blocks('w', n)}(?:${blocks('x', 350)}(?:${blocks('v', 350)}))`
+    const three = (n) =>
+      `${TRACKED}(?:(?:(?:${blocks('x', 400)})${blocks('w', 300)})${blocks('v', n)})`
+    for (const pattern of [left, right, three]) {
+      expect(() => Parser.parse(pattern(696), RE2Flags.PERL)).not.toThrow()
+      expect(() => Parser.parse(pattern(697), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    }
+  })
+
+  it('takes the height of the highest part, and no level for a hoisted concatenation', () => {
+    // k nested captures are k + 1 high; the concatenation around them adds one level,
+    // however many groups it was built through
+    const captures = (k) => nest('(', 'a', ')', k)
+    const left = (k) => `(?:(?:${captures(k)}a.)b.)c.`
+    const right = (k) => `a.(?:b.(?:c.${captures(k)}))`
+    const deep = (k) => `${'(?:'.repeat(2000)}${captures(k)}${'b.)'.repeat(2000)}`
+    for (const pattern of [left, right, deep]) {
+      expect(() => Parser.parse(pattern(998), RE2Flags.PERL)).not.toThrow()
+      expect(() => Parser.parse(pattern(999), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
+    }
+  })
+})
+
+// The rune limit bounds the runes held by the regexp tree. A regexp is pushed again when the
+// group around it closes; its runes are counted when it is first pushed, not every time.
+describe('rune count', () => {
+  const numRunes = (pattern) => {
+    const parser = new Parser(pattern, RE2Flags.PERL)
+    parser.parseInternal()
+    return parser.numRunes
+  }
+  const nest = (open, core, close, depth) => open.repeat(depth) + core + close.repeat(depth)
+
+  // Runs fn with the rune limit lowered to max
+  const withMaxRunes = (max, fn) => {
+    const original = Parser.MAX_RUNES
+    Parser.MAX_RUNES = max
+    try {
+      fn()
+    } finally {
+      Parser.MAX_RUNES = original
+    }
+  }
+
+  it('is the number of runes of a literal, whatever groups are around it', () => {
+    expect(numRunes('a'.repeat(4000))).toBe(4000)
+    expect(numRunes(nest('(?:', 'a'.repeat(4000), ')', 4000))).toBe(4000)
+    expect(numRunes(nest('(', 'a'.repeat(100), ')', 500))).toBe(100)
+    expect(numRunes(`(?:(?:abc)de|(?:fg))h`)).toBe(8)
+  })
+
+  it('does not reject a small literal inside many groups', () => {
+    // counted on every push, these 4000 runes came to more than MAX_RUNES (33,554,432)
+    const pattern = nest('(?:', 'a'.repeat(4000), ')', 4000)
+    expect(() => Parser.parse(pattern, RE2Flags.PERL)).not.toThrow()
+    expect(RE2JS.compile(pattern).matches('a'.repeat(4000))).toBe(true)
+  })
+
+  it('counts a class once as well', () => {
+    const plain = numRunes('[a-cx-z][d-f]')
+    expect(plain).toBe(6)
+    expect(numRunes(nest('(?:', '[a-cx-z][d-f]', ')', 300))).toBe(plain)
+    expect(numRunes(`(?:(?:[a-cx-z])(?:[d-f]))`)).toBe(plain)
+  })
+
+  it('still applies the limit to the runes of the pattern', () => {
+    withMaxRunes(100, () => {
+      expect(() => Parser.parse('a'.repeat(100), RE2Flags.PERL)).not.toThrow()
+      expect(() => Parser.parse('a'.repeat(101), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+      // 100 runes inside 50 groups are still 100 runes
+      expect(() => Parser.parse(nest('(?:', 'a'.repeat(100), ')', 50), RE2Flags.PERL)).not.toThrow()
+      expect(() => Parser.parse(nest('(?:', 'a'.repeat(101), ')', 50), RE2Flags.PERL)).toThrow(
+        Parser.ERR_LARGE
+      )
+      // 51 classes of one range each: 102 runes
+      expect(() => Parser.parse('[a-c]'.repeat(50), RE2Flags.PERL)).not.toThrow()
+      expect(() => Parser.parse('[a-c]'.repeat(51), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    })
   })
 })
 

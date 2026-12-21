@@ -893,6 +893,20 @@ class Parser {
   // Returns null for a CHAR_CLASS that can be merged with the top-of-stack.
   push(re) {
     this.numRunes += re.runes.length
+    return this.repush(re)
+  }
+
+  // repush is push for a regexp that has been on the stack before: the result
+  // of concat or alternate, which is a regexp from the stack or one built from
+  // those, or the regexp of a group. Its runes are already counted.
+  //
+  // Go has only push and counts them again. A group is pushed up to three
+  // times when it closes, so n nested groups around a literal counted the
+  // literal 3n times, and (?:(?:...(?:aaa...a)...)) with 4000 groups around
+  // 4000 runes was rejected as too large with 20 KB of pattern. Counted once,
+  // the number of runes in literals is at most the length of the pattern, as
+  // the comment on MAX_RUNES says.
+  repush(re) {
     if (re.op === Regexp.Op.CHAR_CLASS && re.runes.length === 2 && re.runes[0] === re.runes[1]) {
       if (this.maybeConcat(re.runes[0], this.flags & ~RE2Flags.FOLD_CASE)) {
         return null
@@ -1095,7 +1109,7 @@ class Parser {
     if (subs.length === 0) {
       return this.push(this.newRegexp(Regexp.Op.EMPTY_MATCH))
     }
-    return this.push(this.collapse(subs, Regexp.Op.CONCAT))
+    return this.repush(this.collapse(subs, Regexp.Op.CONCAT))
   }
 
   // alternate replaces the top of the stack (above the topmost '(') with its
@@ -1114,7 +1128,7 @@ class Parser {
     if (subs.length === 0) {
       return this.push(this.newRegexp(Regexp.Op.NO_MATCH))
     }
-    return this.push(this.collapse(subs, Regexp.Op.ALTERNATE))
+    return this.repush(this.collapse(subs, Regexp.Op.ALTERNATE))
   }
 
   // cleanAlt cleans re for eventual inclusion in an alternation.
@@ -1154,7 +1168,25 @@ class Parser {
 
   // hoist returns a new op node over subs, in which the subexpressions of
   // every op node of subs take the place of that node.
+  //
+  // A concatenation built this way is measured here, from its parts, rather
+  // than left for push to measure from all of its subexpressions. Its size is
+  // the sum of the sizes of the parts, whether a part is hoisted or not (the
+  // size of a concatenation is the sum of what it holds). Its height is one
+  // more than the highest part, where a hoisted concatenation counts for what
+  // it holds, one level less than itself. Each part costs one lookup, however
+  // many subexpressions it brings along. A group that adds a piece to the
+  // concatenation of the group inside it, (?:(?:(?:a.)b.)c.) or
+  // a.(?:b.(?:c.)), would otherwise have all the pieces looked up again at
+  // every level, which made that quadratic in the depth.
+  //
+  // An alternation is not measured here: factor changes it first.
   hoist(subs, op) {
+    const sized = op === Regexp.Op.CONCAT && this.size !== null
+    const leveled = op === Regexp.Op.CONCAT && this.height !== null
+    let size = 0
+    let height = 0 // of the highest part
+
     // Concatenate subs iff op is same.
     // Compute length in first pass.
     let len = 0
@@ -1165,17 +1197,37 @@ class Parser {
     let i = 0
     for (let sub of subs) {
       if (sub.op === op) {
+        if (sub.subs.length > 0) {
+          if (sized) {
+            size += this.calcSize(sub)
+          }
+          if (leveled) {
+            height = Math.max(height, this.calcHeight(sub) - 1)
+          }
+        }
         for (let j = 0; j < sub.subs.length; j++) {
           newsubs[i++] = sub.subs[j]
         }
         this.reuse(sub)
       } else {
+        if (sized) {
+          size += this.calcSize(sub)
+        }
+        if (leveled) {
+          height = Math.max(height, this.calcHeight(sub))
+        }
         newsubs[i++] = sub
       }
     }
 
     const re = this.newRegexp(op)
     re.subs = newsubs
+    if (sized) {
+      this.size.set(re, Math.max(1, size))
+    }
+    if (leveled) {
+      this.height.set(re, 1 + height)
+    }
     return re
   }
 
@@ -2028,19 +2080,19 @@ class Parser {
       re2.subs = [re1]
       // re2 was measured as the opening parenthesis it was (see forget).
       this.forget(re2)
-      this.push(re2)
+      this.repush(re2)
       return
     }
 
     if (re2.cap === 0) {
       // Just for grouping.
-      this.push(re1)
+      this.repush(re1)
     } else {
       re2.op = Regexp.Op.CAPTURE
       re2.subs = [re1]
       // re2 was measured as the opening parenthesis it was (see forget).
       this.forget(re2)
-      this.push(re2)
+      this.repush(re2)
     }
   }
 
