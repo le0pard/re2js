@@ -888,8 +888,8 @@ describe('recorded sizes and heights', () => {
     const re = parser.parseInternal()
 
     const fresh = new Parser('', flags)
-    fresh.calcSize(re, true)
-    fresh.calcHeight(re, true)
+    fresh.calcSize(re)
+    fresh.calcHeight(re)
     const stale = []
     for (const [node, size] of fresh.size) {
       if (parser.size.has(node) && parser.size.get(node) !== size) {
@@ -925,6 +925,8 @@ describe('recorded sizes and heights', () => {
     ['classes merged from literals', 'a|b|c|[d-f]|.'],
     ['empty alternatives', 'ab|ab|abc||'],
     ['groups, captures and lookbehinds', '(a)(?:(b)|(?<=cd)e)(?<!f)g'],
+    ['a regexp pushed again by the groups around it', '(?:(?:(?:a.b)))(?:(?:(c|d.)))((e))'],
+    ['captures and lookbehinds around groups', '((?:(?:ab|a.)))(?<=(?:(?:x.y)))(?<!(?:p|qq))'],
     ['found by fuzzing', 'aa*(?i:a)b|(a)aabAb?(ab)'],
     [
       'found by fuzzing, nested',
@@ -1008,6 +1010,100 @@ describe('recorded sizes and heights', () => {
       expect(stale, pattern).toEqual([])
     }
     expect(parsed).toBeGreaterThan(1500)
+  })
+})
+
+// Every closing parenthesis pushes the regexp of its group again, up to three times (the
+// concatenation, the alternation and the group itself are the same regexp when the group holds
+// nothing else). Go measures a regexp again on every push; n nested groups around n pieces then
+// cost n * n, and non-capturing groups add no height, so the nesting limit does not bound n.
+// A regexp that is on record is right (see Parser.forget) and is not measured again.
+describe('groups around a regexp that is already measured', () => {
+  // Counts how often the records are consulted
+  class CountingMap extends Map {
+    constructor() {
+      super()
+      this.reads = 0
+    }
+
+    get(key) {
+      this.reads++
+      return super.get(key)
+    }
+
+    has(key) {
+      this.reads++
+      return super.has(key)
+    }
+  }
+
+  // The lookups of recorded sizes and heights made while parsing pattern
+  const recordReads = (pattern) => {
+    const parser = new Parser(pattern, RE2Flags.PERL)
+    parser.size = new CountingMap()
+    parser.height = new CountingMap()
+    parser.parseInternal()
+    return parser.size.reads + parser.height.reads
+  }
+  const nest = (open, core, close, depth) => open.repeat(depth) + core + close.repeat(depth)
+  const blocks = (n) => 'x{1000}'.repeat(n) // n * 1000 instructions
+  const TRACKED = 'y{1000}y{1000}' // sizes are recorded from the start; 2000 instructions
+
+  it.each([
+    ['a concatenation', (pieces) => 'a.'.repeat(pieces)],
+    ['an alternation', (pieces) => 'a.|b.|'.repeat(pieces / 2)],
+    ['character classes', (pieces) => '[ab][cd]'.repeat(pieces / 2)],
+    ['repeats', (pieces) => 'x{2}y{2}'.repeat(pieces / 2)]
+  ])('costs the same per group whatever the group holds: %s', (_name, content) => {
+    // lookups added by 100 more levels of (?: ... ), for contents of two sizes
+    const perHundredGroups = (pieces) =>
+      recordReads(nest('(?:', content(pieces), ')', 200)) -
+      recordReads(nest('(?:', content(pieces), ')', 100))
+
+    // (both contents have more than MAX_HEIGHT regexps, so heights are recorded in both)
+    const small = perHundredGroups(1200)
+    expect(perHundredGroups(4800)).toBe(small)
+    // a few lookups per group, not one per piece
+    expect(small).toBeLessThan(100 * 20)
+  })
+
+  it('parses nested groups into the regexp of a single group', () => {
+    const single = Parser.parse(`(?:${'a.'.repeat(50)})`, RE2Flags.PERL)
+    const nested = Parser.parse(nest('(?:', 'a.'.repeat(50), ')', 3000), RE2Flags.PERL)
+    expect(dumpRegexp(nested)).toEqual(dumpRegexp(single))
+  })
+
+  it('measures a group that turns its opening parenthesis into a capture', () => {
+    // The node of ( is on record as one instruction; as a capture it takes 2 more than
+    // what it holds: 2000 + 2 + n * 1000 instructions against a limit of 1,398,101
+    expect(() => Parser.parse(`${TRACKED}(${blocks(1396)})`, RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(`${TRACKED}(${blocks(1397)})`, RE2Flags.PERL)).toThrow(
+      Parser.ERR_LARGE
+    )
+    // three captures: 2000 + 6 + n * 1000
+    expect(() => Parser.parse(`${TRACKED}(((${blocks(1396)})))`, RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(`${TRACKED}(((${blocks(1397)})))`, RE2Flags.PERL)).toThrow(
+      Parser.ERR_LARGE
+    )
+  })
+
+  it('measures a group that turns its opening parenthesis into a lookbehind', () => {
+    const flags = RE2Flags.PERL | RE2Flags.LOOKBEHIND
+    expect(() => Parser.parse(`${TRACKED}(?<=${blocks(1396)})`, flags)).not.toThrow()
+    expect(() => Parser.parse(`${TRACKED}(?<=${blocks(1397)})`, flags)).toThrow(Parser.ERR_LARGE)
+    expect(() => Parser.parse(`${TRACKED}(?<!${blocks(1397)})`, flags)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('applies the size limit the same through any number of enclosing groups', () => {
+    const grouped = (n) => TRACKED + nest('(?:', `(${blocks(n)})`, ')', 500)
+    expect(() => Parser.parse(grouped(1396), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(grouped(1397), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('applies the height limit the same through any number of enclosing groups', () => {
+    const grouped = (captures) => nest('(?:', nest('(', 'a', ')', captures), ')', 2000)
+    expect(() => Parser.parse(grouped(999), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(grouped(1000), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
   })
 })
 

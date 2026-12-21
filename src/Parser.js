@@ -592,10 +592,18 @@ class Parser {
   // calcSize and calcHeight measure a regexp once and then answer from the
   // record: the size of a regexp is the sum of the recorded sizes of its
   // subexpressions. A record is therefore only good for as long as the regexp
-  // it describes stays as it is. Whatever changes a regexp that may have been
-  // measured (gives it more or fewer runes or subexpressions, or another life
-  // through the free list) must forget it here, and it is measured again
-  // the next time a regexp that contains it is checked.
+  // it describes stays as it is. Whatever changes the size or the height of a
+  // regexp that may have been measured (gives a literal more or fewer runes,
+  // gives a regexp other subexpressions or another operator, or another life
+  // through the free list) must forget it here, and it is measured again the
+  // next time it, or a regexp that contains it, is checked. checkSize and
+  // checkHeight rely on this: they take a record that exists as correct.
+  //
+  // Changes that keep both do not need it: a character class is one
+  // instruction and one level whatever it matches, so merging classes or
+  // single-rune literals into a class (mergeCharClass), cleaning a class up
+  // (cleanAlt) and turning a one-rune class into a literal (push) leave the
+  // records right.
   //
   // Go keeps the size on record in two places where the regexp changes, and
   // both let a pattern past MAX_SIZE:
@@ -654,8 +662,20 @@ class Parser {
     this.forget(re)
   }
 
+  // checkSize fails if re is larger than MAX_SIZE.
+  //
+  // Go measures re again here whatever is on record for it (calcSize with
+  // force set), in case it has changed since. That costs the number of
+  // subexpressions of re on every push, and the same regexp is pushed again
+  // for every group that encloses it: three times per closing parenthesis, by
+  // concat, alternate and parseRightParen. n nested groups around a
+  // concatenation of n pieces cost n * n that way (seconds for 50 KB), and
+  // non-capturing groups add no height, so MAX_HEIGHT does not bound n.
+  //
+  // Here a regexp that changes loses its records (see forget), so one that is
+  // on record is measured correctly already and is not measured again.
   checkSize(re) {
-    if (this.tracksSize(re) && this.calcSize(re, true) > Parser.MAX_SIZE) {
+    if (this.tracksSize(re) && this.calcSize(re) > Parser.MAX_SIZE) {
       throw new RE2JSSyntaxException(Parser.ERR_LARGE)
     }
   }
@@ -702,16 +722,16 @@ class Parser {
   }
 
   // calcSize returns the compiled size of re, in instructions, and records it.
-  // A recorded size is used as is, except for re itself when force is set.
+  // A recorded size is used as is, for re and for its subexpressions.
   //
   // Go's calcSize recurses into the subexpressions. Here the nodes whose
   // subexpressions are not sized yet wait on an explicit stack instead, so the
   // JS call stack does not grow with the height of the tree. That matters for
   // trees that have not passed checkHeight yet, which can be arbitrarily deep.
-  calcSize(re, force = false) {
+  calcSize(re) {
     if (this.size === null) {
       this.size = new Map()
-    } else if (!force && this.size.has(re)) {
+    } else if (this.size.has(re)) {
       return this.size.get(re)
     }
 
@@ -792,8 +812,10 @@ class Parser {
     return Math.max(1, size)
   }
 
+  // checkHeight fails if re is higher than MAX_HEIGHT. Like checkSize, it
+  // does not measure again a regexp that is on record.
   checkHeight(re) {
-    if (this.tracksHeight() && this.calcHeight(re, true) > Parser.MAX_HEIGHT) {
+    if (this.tracksHeight() && this.calcHeight(re) > Parser.MAX_HEIGHT) {
       throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
     }
   }
@@ -815,12 +837,12 @@ class Parser {
   }
 
   // calcHeight returns the height of re and records it. A recorded height is
-  // used as is, except for re itself when force is set. Like calcSize, it
-  // keeps the nodes that wait for their subexpressions on an explicit stack.
-  calcHeight(re, force = false) {
+  // used as is, for re and for its subexpressions. Like calcSize, it keeps the
+  // nodes that wait for their subexpressions on an explicit stack.
+  calcHeight(re) {
     if (this.height === null) {
       this.height = new Map()
-    } else if (!force && this.height.has(re)) {
+    } else if (this.height.has(re)) {
       return this.height.get(re)
     }
 
@@ -2004,6 +2026,8 @@ class Parser {
         re2.op = Regexp.Op.NLB
       }
       re2.subs = [re1]
+      // re2 was measured as the opening parenthesis it was (see forget).
+      this.forget(re2)
       this.push(re2)
       return
     }
@@ -2014,6 +2038,8 @@ class Parser {
     } else {
       re2.op = Regexp.Op.CAPTURE
       re2.subs = [re1]
+      // re2 was measured as the opening parenthesis it was (see forget).
+      this.forget(re2)
       this.push(re2)
     }
   }
