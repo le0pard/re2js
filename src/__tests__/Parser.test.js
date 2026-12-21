@@ -235,6 +235,12 @@ describe('.parse', () => {
     ['x{2}|x{2}[0-9]', 'cat{rep{2,2 lit{x}}alt{emp{}cc{0x30-0x39}}}'],
     ['x{2}y|x{2}[0-9]y', 'cat{rep{2,2 lit{x}}alt{lit{y}cat{cc{0x30-0x39}lit{y}}}}'],
     ['a.*?c|a.*?b', 'cat{lit{a}alt{cat{nstar{dot{}}lit{c}}cat{nstar{dot{}}lit{b}}}}'],
+    // RE2 issue 467 (fixed there in December 2023): a case-folded literal merged into a class
+    // that already holds the rune must still add the other case. These four factor alike.
+    ['0A|0[aA]', 'cat{lit{0}cc{0x41 0x61}}'],
+    ['0a|0[aA]', 'cat{lit{0}cc{0x41 0x61}}'],
+    ['0[aA]|0A', 'cat{lit{0}cc{0x41 0x61}}'],
+    ['0[aA]|0a', 'cat{lit{0}cc{0x41 0x61}}'],
 
     // Valid repetitions
     ['((((((((((x{2}){2}){2}){2}){2}){2}){2}){2}){2}))', null],

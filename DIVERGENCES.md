@@ -166,6 +166,9 @@ yarn fuzz                 # engines against each other, sets, native RegExp, and
 
 The Go fuzzer compares compile acceptance and match results with Go on random patterns, so an unintended difference on ordinary patterns shows up there. It does not produce patterns near the limits; the tests named in this document cover those.
 
-## Not checked
+## Upstream fixes that were checked
 
-RE2 fixed two bugs in prefix factoring in December 2023 and February 2024 (`re2/parse.cc`). Whether the Go-derived factoring code here has the same bugs has not been checked.
+RE2 fixed two bugs in prefix factoring that do not apply here:
+
+- **December 2023, RE2 issue 467.** RE2's `AddFoldedRange` stopped early when the class already held the rune, so `0A|0[aA]` and its three variants factored differently. The Go-derived code adds every rune of the fold orbit without that shortcut. The four patterns are in the `.parse` table of `Parser.test.js` with RE2's expected tree.
+- **February 2024, RE2 issue 477.** RE2's `LeadingString` dropped the Latin-1 flag of a factored prefix. RE2JS, like Go, has no Latin-1 parse mode; the only flag of a literal that later stages read is `FOLD_CASE`, which factoring keeps.
