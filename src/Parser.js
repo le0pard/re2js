@@ -129,6 +129,24 @@ class Parser {
   // until we've allocated at least maxHeight Regexp structures.
   static MAX_HEIGHT = 1000
 
+  // MAX_GROUP_DEPTH is the maximum depth to which groups (capturing or not,
+  // flag groups and lookbehinds alike) may be nested.
+  //
+  // Go and RE2 have no such limit. They bound the height of the tree (Go) or
+  // nothing (RE2), and a non-capturing group adds no height. But every level
+  // of grouping makes the parser go over what the levels inside it have
+  // built: the concatenation or alternation of an inner group is hoisted into
+  // the one around it, which copies it, and an alternation is factored again
+  // from the start, because factoring a list twice is not the same as
+  // factoring it once. That work is (number of levels) x (size of the
+  // contents), quadratic in the length of a pattern such as
+  // (?:(?:(?:a|b)|c)|d)..., and it cannot be avoided without building other
+  // trees than Go does. So the number of levels is bounded instead, as PCRE2
+  // and the Rust regex crate do; the value is their default. Patterns written
+  // by people stay far below it: the comment on maxHeight above reports a
+  // deepest nesting of 128 in a large code base.
+  static MAX_GROUP_DEPTH = 250
+
   // maxSize is the maximum size of a compiled regexp in Insts.
   // It too is somewhat arbitrarily chosen, but the idea is to be large enough
   // to allow significant regexps while at the same time small enough that
@@ -535,15 +553,18 @@ class Parser {
     return t.pop()
   }
 
-  // recursively check for captures
+  // hasCapture reports whether re contains a capturing group.
+  // The tree is walked with an explicit stack: its height is limited by
+  // MAX_HEIGHT, but the JS call stack has no fixed relation to that limit.
   static hasCapture(re) {
     if (re === null) return false
 
-    if (re.op === Regexp.Op.CAPTURE) return true
-
-    if (re.subs) {
-      for (let sub of re.subs) {
-        if (Parser.hasCapture(sub)) return true
+    const stack = [re]
+    while (stack.length > 0) {
+      const cur = stack.pop()
+      if (cur.op === Regexp.Op.CAPTURE) return true
+      for (let i = 0; i < cur.subs.length; i++) {
+        stack.push(cur.subs[i])
       }
     }
 
@@ -568,6 +589,7 @@ class Parser {
     this.height = null // regexp height, for height limit check
     this.size = null // regexp compiled size, for size limit check
     this.nlb = 0 // Number of lookbehinds seen
+    this.groupDepth = 0 // number of groups that are open, for the nesting limit
   }
 
   // Allocate a Regexp, from the free list if possible.
@@ -584,10 +606,47 @@ class Parser {
     return re
   }
 
-  reuse(re) {
-    if (this.height !== null && this.height.has(re)) {
+  // forget drops the size and the height recorded for re.
+  //
+  // calcSize and calcHeight measure a regexp once and then answer from the
+  // record: the size of a regexp is the sum of the recorded sizes of its
+  // subexpressions. A record is therefore only good for as long as the regexp
+  // it describes stays as it is. Whatever changes the size or the height of a
+  // regexp that may have been measured (gives a literal more or fewer runes,
+  // gives a regexp other subexpressions or another operator, or another life
+  // through the free list) must forget it here, and it is measured again the
+  // next time it, or a regexp that contains it, is checked. checkSize and
+  // checkHeight rely on this: they take a record that exists as correct.
+  //
+  // Changes that keep both do not need it: a character class is one
+  // instruction and one level whatever it matches, so merging classes or
+  // single-rune literals into a class (mergeCharClass), cleaning a class up
+  // (cleanAlt) and turning a one-rune class into a literal (push) leave the
+  // records right.
+  //
+  // Go keeps the size on record in two places where the regexp changes, and
+  // both let a pattern past MAX_SIZE:
+  //  - reuse drops only the height. A small node recycled as the alternation
+  //    of large suffixes that factor builds kept its small size, and an
+  //    alternation several times over the limit passed the check (while a
+  //    large node recycled as a small one made a regexp under the limit look
+  //    too large).
+  //  - maybeConcat appends to a literal that was measured when it had one
+  //    rune. With size tracking already on, (?:aaa...a.){1000} counted the
+  //    literal as 1 whatever its length.
+  forget(re) {
+    if (this.height !== null) {
       this.height.delete(re)
     }
+    if (this.size !== null) {
+      this.size.delete(re)
+    }
+  }
+
+  // reuse puts re on the free list, from which newRegexp takes it again as a
+  // different regexp.
+  reuse(re) {
+    this.forget(re)
     if (re.subs !== null && re.subs.length > 0) {
       re.subs[0] = this.free
     }
@@ -602,7 +661,47 @@ class Parser {
     this.checkHeight(re)
   }
 
+  // forgetLimits stands in for checkLimits where factor has removed a prefix
+  // from re. Go calls checkLimits there, which measures re again; a level of
+  // factoring then costs the size of everything it leaves behind, whatever it
+  // removed, and factoring costs that once per level (most of the time spent
+  // on .x|..x|...x|... or on alternatives that share a long run of dots).
+  //
+  // Measuring is not needed at that point. Removing a prefix makes a regexp
+  // no larger and no higher, and an alternative over a limit puts the regexp
+  // that will contain it over that limit too, where push checks it. What must
+  // not survive is the size and height recorded for re, which are now out of
+  // date. So the bookkeeping of checkLimits runs as usual, and the records are
+  // dropped instead of replaced: calcSize and calcHeight measure re again when
+  // the regexp that contains it is checked. No runes are added by factor, so
+  // the rune count is not looked at.
+  forgetLimits(re) {
+    this.tracksSize(re)
+    this.tracksHeight()
+    this.forget(re)
+  }
+
+  // checkSize fails if re is larger than MAX_SIZE.
+  //
+  // Go measures re again here whatever is on record for it (calcSize with
+  // force set), in case it has changed since. That costs the number of
+  // subexpressions of re on every push, and the same regexp is pushed again
+  // for every group that encloses it: three times per closing parenthesis, by
+  // concat, alternate and parseRightParen. n nested groups around a
+  // concatenation of n pieces cost n * n that way (seconds for 50 KB), and
+  // non-capturing groups add no height, so MAX_HEIGHT does not bound n.
+  //
+  // Here a regexp that changes loses its records (see forget), so one that is
+  // on record is measured correctly already and is not measured again.
   checkSize(re) {
+    if (this.tracksSize(re) && this.calcSize(re) > Parser.MAX_SIZE) {
+      throw new RE2JSSyntaxException(Parser.ERR_LARGE)
+    }
+  }
+
+  // tracksSize reports whether the parser records the sizes of the regexps it
+  // builds. It first counts re in, which may be what makes it start.
+  tracksSize(re) {
     if (this.size === null) {
       // We haven't started tracking size yet.
       // Do a relatively cheap check to see if we need to start.
@@ -627,7 +726,7 @@ class Parser {
         }
       }
       if (this.numRegexp < Math.floor(Parser.MAX_SIZE / this.repeats)) {
-        return
+        return false
       }
 
       // We need to start tracking size.
@@ -638,19 +737,48 @@ class Parser {
         this.checkSize(reEx)
       }
     }
-
-    if (this.calcSize(re, true) > Parser.MAX_SIZE) {
-      throw new RE2JSSyntaxException(Parser.ERR_LARGE)
-    }
+    return true
   }
 
-  calcSize(re, force = false) {
-    if (!force && this.size !== null) {
-      if (this.size.has(re)) {
-        return this.size.get(re)
-      }
+  // calcSize returns the compiled size of re, in instructions, and records it.
+  // A recorded size is used as is, for re and for its subexpressions.
+  //
+  // Go's calcSize recurses into the subexpressions. Here the nodes whose
+  // subexpressions are not sized yet wait on an explicit stack instead, so the
+  // JS call stack does not grow with the height of the tree. That matters for
+  // trees that have not passed checkHeight yet, which can be arbitrarily deep.
+  calcSize(re) {
+    if (this.size === null) {
+      this.size = new Map()
+    } else if (this.size.has(re)) {
+      return this.size.get(re)
     }
 
+    const sizes = this.size
+    const stack = [re]
+    while (stack.length > 0) {
+      const cur = stack[stack.length - 1]
+      const subs = cur.subs
+      let pending = false
+      for (let i = 0; i < subs.length; i++) {
+        if (!sizes.has(subs[i])) {
+          stack.push(subs[i])
+          pending = true
+        }
+      }
+      if (pending) {
+        // Come back to cur once its subexpressions are sized.
+        continue
+      }
+      stack.pop()
+      sizes.set(cur, Parser.sizeOf(cur, sizes))
+    }
+    return sizes.get(re)
+  }
+
+  // sizeOf returns the compiled size of re, given the sizes of its
+  // subexpressions.
+  static sizeOf(re, sizes) {
     let size = 0
     switch (re.op) {
       case Regexp.Op.LITERAL: {
@@ -658,27 +786,33 @@ class Parser {
         break
       }
       case Regexp.Op.PLB:
-      case Regexp.Op.NLB:
+      case Regexp.Op.NLB: {
+        // What Compiler.lookBehind emits around the subexpression: LB_WRITE,
+        // LB_CHECK and the two instructions of the non-greedy .* that starts
+        // the automaton of the lookbehind.
+        size = 4 + sizes.get(re.subs[0])
+        break
+      }
       case Regexp.Op.CAPTURE:
       case Regexp.Op.STAR: {
         // star can be 1+ or 2+; assume 2 pessimistically
-        size = 2 + this.calcSize(re.subs[0])
+        size = 2 + sizes.get(re.subs[0])
         break
       }
       case Regexp.Op.PLUS:
       case Regexp.Op.QUEST: {
-        size = 1 + this.calcSize(re.subs[0])
+        size = 1 + sizes.get(re.subs[0])
         break
       }
       case Regexp.Op.CONCAT: {
-        for (let sub of re.subs) {
-          size = size + this.calcSize(sub)
+        for (let i = 0; i < re.subs.length; i++) {
+          size = size + sizes.get(re.subs[i])
         }
         break
       }
       case Regexp.Op.ALTERNATE: {
-        for (let sub of re.subs) {
-          size = size + this.calcSize(sub)
+        for (let i = 0; i < re.subs.length; i++) {
+          size = size + sizes.get(re.subs[i])
         }
         if (re.subs.length > 1) {
           size = size + re.subs.length - 1
@@ -686,7 +820,7 @@ class Parser {
         break
       }
       case Regexp.Op.REPEAT: {
-        let sub = this.calcSize(re.subs[0])
+        const sub = sizes.get(re.subs[0])
         if (re.max === -1) {
           if (re.min === 0) {
             size = 2 + sub // x*
@@ -700,18 +834,23 @@ class Parser {
         break
       }
     }
-
-    size = Math.max(1, size)
-    if (this.size === null) {
-      this.size = new Map()
-    }
-    this.size.set(re, size)
-    return size
+    return Math.max(1, size)
   }
 
+  // checkHeight fails if re is higher than MAX_HEIGHT. Like checkSize, it
+  // does not measure again a regexp that is on record.
   checkHeight(re) {
+    if (this.tracksHeight() && this.calcHeight(re) > Parser.MAX_HEIGHT) {
+      throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
+    }
+  }
+
+  // tracksHeight reports whether the parser records the heights of the regexps
+  // it builds, which it starts to do once there are enough of them to exceed
+  // the limit.
+  tracksHeight() {
     if (this.numRegexp < Parser.MAX_HEIGHT) {
-      return
+      return false
     }
     if (this.height === null) {
       this.height = new Map()
@@ -719,30 +858,43 @@ class Parser {
         this.checkHeight(reEx)
       }
     }
-    if (this.calcHeight(re, true) > Parser.MAX_HEIGHT) {
-      throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
-    }
+    return true
   }
 
-  calcHeight(re, force = false) {
-    if (!force && this.height !== null) {
-      if (this.height.has(re)) {
-        return this.height.get(re)
-      }
-    }
-    let h = 1
-    for (let sub of re.subs) {
-      const hsub = this.calcHeight(sub)
-      if (h < 1 + hsub) {
-        h = 1 + hsub
-      }
-    }
-
+  // calcHeight returns the height of re and records it. A recorded height is
+  // used as is, for re and for its subexpressions. Like calcSize, it keeps the
+  // nodes that wait for their subexpressions on an explicit stack.
+  calcHeight(re) {
     if (this.height === null) {
       this.height = new Map()
+    } else if (this.height.has(re)) {
+      return this.height.get(re)
     }
-    this.height.set(re, h)
-    return h
+
+    const heights = this.height
+    const stack = [re]
+    while (stack.length > 0) {
+      const cur = stack[stack.length - 1]
+      const subs = cur.subs
+      let h = 1
+      let pending = false
+      for (let i = 0; i < subs.length; i++) {
+        const hsub = heights.get(subs[i])
+        if (hsub === undefined) {
+          stack.push(subs[i])
+          pending = true
+        } else if (h < 1 + hsub) {
+          h = 1 + hsub
+        }
+      }
+      if (pending) {
+        // Come back to cur once its subexpressions are measured.
+        continue
+      }
+      stack.pop()
+      heights.set(cur, h)
+    }
+    return heights.get(re)
   }
 
   // Parse stack manipulation.
@@ -766,6 +918,26 @@ class Parser {
   // Returns null for a CHAR_CLASS that can be merged with the top-of-stack.
   push(re) {
     this.numRunes += re.runes.length
+    return this.repush(re)
+  }
+
+  // repush is push for a regexp that has been on the stack before: the result
+  // of concat or alternate, which is a regexp from the stack or one built from
+  // those, or the regexp of a group. Its runes are already counted.
+  //
+  // Go has only push and counts them again. A group is pushed up to three
+  // times when it closes, so n nested groups around a literal counted the
+  // literal 3n times, and (?:(?:...(?:aaa...a)...)) with 4000 groups around
+  // 4000 runes was rejected as too large with 20 KB of pattern. Counted once,
+  // the number of runes in literals is at most the length of the pattern, as
+  // the comment on MAX_RUNES says.
+  //
+  // What the count does not see is a class that swapVerticalBar or factor
+  // merges out of literals: a|c becomes [ac], which holds two runes per range
+  // (more with case folding) where one per literal was counted. That stays
+  // within a small factor of the length of the pattern; the classes that can
+  // be large, such as \pL, are counted in full when they are pushed.
+  repush(re) {
     if (re.op === Regexp.Op.CHAR_CLASS && re.runes.length === 2 && re.runes[0] === re.runes[1]) {
       if (this.maybeConcat(re.runes[0], this.flags & ~RE2Flags.FOLD_CASE)) {
         return null
@@ -834,10 +1006,13 @@ class Parser {
     for (let i = 0; i < re1.runes.length; i++) {
       re2.runes.push(re1.runes[i])
     }
+    // re2 is longer than when it was measured (see forget).
+    this.forget(re2)
     // Reuse re1 if possible.
     if (r >= 0) {
       re1.runes = [r]
       re1.flags = flags
+      this.forget(re1)
       return true
     }
     this.pop()
@@ -868,6 +1043,16 @@ class Parser {
     const re = this.newRegexp(op)
     re.flags = this.flags
     return this.push(re)
+  }
+
+  // leftParen pushes the marker of a group that the pattern opens and returns
+  // it. It fails if that nests groups deeper than MAX_GROUP_DEPTH.
+  leftParen() {
+    if (this.groupDepth >= Parser.MAX_GROUP_DEPTH) {
+      throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
+    }
+    this.groupDepth++
+    return this.op(Regexp.Op.LEFT_PAREN)
   }
 
   // repeat replaces the top stack element with itself repeated according to
@@ -923,26 +1108,34 @@ class Parser {
   // We avoid this by only calling repeatIsValid when min or max >= 2.
   // In that case the depth of any >= 2 nesting can only get to 9 without
   // triggering a parse error, so each subtree can only be rewalked 9 times.
+  //
+  // The walk uses an explicit stack of (regexp, remaining n) pairs rather than
+  // recursion, so it does not depend on the size of the JS call stack.
   repeatIsValid(re, n) {
-    if (re.op === Regexp.Op.REPEAT) {
-      let m = re.max
-      if (m === 0) {
-        return true
+    const stack = [re]
+    const limits = [n]
+    while (stack.length > 0) {
+      const cur = stack.pop()
+      let limit = limits.pop()
+      if (cur.op === Regexp.Op.REPEAT) {
+        let m = cur.max
+        if (m === 0) {
+          continue
+        }
+        if (m < 0) {
+          m = cur.min
+        }
+        if (m > limit) {
+          return false
+        }
+        if (m > 0) {
+          limit = Math.trunc(limit / m)
+        }
       }
-      if (m < 0) {
-        m = re.min
-      }
-      if (m > n) {
-        return false
-      }
-      if (m > 0) {
-        n = Math.trunc(n / m)
-      }
-    }
 
-    for (let sub of re.subs) {
-      if (!this.repeatIsValid(sub, n)) {
-        return false
+      for (let i = 0; i < cur.subs.length; i++) {
+        stack.push(cur.subs[i])
+        limits.push(limit)
       }
     }
 
@@ -957,7 +1150,7 @@ class Parser {
     if (subs.length === 0) {
       return this.push(this.newRegexp(Regexp.Op.EMPTY_MATCH))
     }
-    return this.push(this.collapse(subs, Regexp.Op.CONCAT))
+    return this.repush(this.collapse(subs, Regexp.Op.CONCAT))
   }
 
   // alternate replaces the top of the stack (above the topmost '(') with its
@@ -976,7 +1169,7 @@ class Parser {
     if (subs.length === 0) {
       return this.push(this.newRegexp(Regexp.Op.NO_MATCH))
     }
-    return this.push(this.collapse(subs, Regexp.Op.ALTERNATE))
+    return this.repush(this.collapse(subs, Regexp.Op.ALTERNATE))
   }
 
   // cleanAlt cleans re for eventual inclusion in an alternation.
@@ -1007,6 +1200,34 @@ class Parser {
     if (subs.length === 1) {
       return subs[0]
     }
+    const re = this.hoist(subs, op)
+    if (op === Regexp.Op.ALTERNATE) {
+      return this.alternation(re, this.factor(re.subs))
+    }
+    return re
+  }
+
+  // hoist returns a new op node over subs, in which the subexpressions of
+  // every op node of subs take the place of that node.
+  //
+  // A concatenation built this way is measured here, from its parts, rather
+  // than left for push to measure from all of its subexpressions. Its size is
+  // the sum of the sizes of the parts, whether a part is hoisted or not (the
+  // size of a concatenation is the sum of what it holds). Its height is one
+  // more than the highest part, where a hoisted concatenation counts for what
+  // it holds, one level less than itself. Each part costs one lookup, however
+  // many subexpressions it brings along. A group that adds a piece to the
+  // concatenation of the group inside it, (?:(?:(?:a.)b.)c.) or
+  // a.(?:b.(?:c.)), would otherwise have all the pieces looked up again at
+  // every level, which made that quadratic in the depth.
+  //
+  // An alternation is not measured here: factor changes it first.
+  hoist(subs, op) {
+    const sized = op === Regexp.Op.CONCAT && this.size !== null
+    const leveled = op === Regexp.Op.CONCAT && this.height !== null
+    let size = 0
+    let height = 0 // of the highest part
+
     // Concatenate subs iff op is same.
     // Compute length in first pass.
     let len = 0
@@ -1017,25 +1238,49 @@ class Parser {
     let i = 0
     for (let sub of subs) {
       if (sub.op === op) {
+        if (sub.subs.length > 0) {
+          if (sized) {
+            size += this.calcSize(sub)
+          }
+          if (leveled) {
+            height = Math.max(height, this.calcHeight(sub) - 1)
+          }
+        }
         for (let j = 0; j < sub.subs.length; j++) {
           newsubs[i++] = sub.subs[j]
         }
         this.reuse(sub)
       } else {
+        if (sized) {
+          size += this.calcSize(sub)
+        }
+        if (leveled) {
+          height = Math.max(height, this.calcHeight(sub))
+        }
         newsubs[i++] = sub
       }
     }
 
-    let re = this.newRegexp(op)
+    const re = this.newRegexp(op)
     re.subs = newsubs
-    if (op === Regexp.Op.ALTERNATE) {
-      // re.subs = this.factor(re.subs, re.flags)
-      re.subs = this.factor(re.subs)
-      if (re.subs.length === 1) {
-        const old = re
-        re = re.subs[0]
-        this.reuse(old)
-      }
+    if (sized) {
+      this.size.set(re, Math.max(1, size))
+    }
+    if (leveled) {
+      this.height.set(re, 1 + height)
+    }
+    return re
+  }
+
+  // alternation gives the ALTERNATE node re its factored subexpressions and
+  // returns it. An alternation of a single subexpression is replaced by that
+  // subexpression.
+  alternation(re, subs) {
+    re.subs = subs
+    if (re.subs.length === 1) {
+      const old = re
+      re = re.subs[0]
+      this.reuse(old)
     }
     return re
   }
@@ -1051,35 +1296,119 @@ class Parser {
   // which simplifies by character class introduction to
   //     A(B[CD]|EF)|BC[XY]
   //
+  // Go's factor calls itself (through collapse) to factor the suffixes that
+  // are left after a common prefix is removed. Each call removes one prefix,
+  // so the pattern chooses the depth: ab|aab|aaab|... and .x|..x|...x|... nest
+  // once per alternative, and ...x|...y once per dot. The JS call stack is
+  // small, cannot grow and has no fixed relation to the parser's limits, so
+  // the nesting is kept in an explicit stack of frames instead, as RE2 does
+  // (re2/parse.cc, FactorAlternation). A frame holds the state of the loop
+  // that is waiting for its suffixes; the rounds themselves, and the order in
+  // which regexps are allocated, reused and checked, are those of Go.
   factor(array) {
     if (array.length < 2) {
       return array
     }
-    // The following code is subtle, because it's a literal JS
-    // translation of code that makes clever use of Go "slices".
-    // A slice is a triple (array, offset, length), and the Go
-    // implementation uses two slices, |sub| and |out| backed by the
-    // same array.  In JS, we have to be explicit about all of these
-    // variables, so:
-    //
-    // Go    JS
-    // sub   (array, s, lensub)
-    // out   (array, 0, lenout)   // (always a prefix of |array|)
-    //
-    // In the comments we'll use the logical notation of go slices, e.g. sub[i]
-    // even though the JS code will read array[s + i].
 
-    let s = 0 // offset of first |sub| within array.
-    let lensub = array.length // = len(sub)
-    let lenout = 0 // = len(out)
-    // Round 1: Factor out common literal prefixes.
-    // Note: (str, strlen) and (istr, istrlen) are like Go slices
-    // onto a prefix of some Regexp's runes array (hence offset=0).
-    let str = null
-    let strlen = 0
-    let strflags = 0
-    let start = 0
-    for (let i = 0; i <= lensub; i++) {
+    // Frames of the alternations that wait for the one being factored.
+    const stack = []
+    let frame = Parser.factorFrame(array, null)
+    for (;;) {
+      // Rounds 1 and 2 stop at every run of alternatives with a common
+      // prefix, with the prefix removed and kept in the frame.
+      const suffixes = frame.round === 1 ? this.factorRound1(frame) : this.factorRound2(frame)
+      if (suffixes !== null) {
+        // In Go: suffix := p.collapse(sub[start:i], OpAlternate)
+        stack.push(frame)
+        // Every waiting frame wraps its suffix in a concatenation, so the
+        // result is higher than the stack is deep. Past MAX_HEIGHT it can
+        // only be rejected by checkHeight; stop here rather than build it.
+        if (stack.length >= Parser.MAX_HEIGHT) {
+          throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
+        }
+        const alt = this.hoist(suffixes, Regexp.Op.ALTERNATE)
+        frame = Parser.factorFrame(alt.subs, alt)
+        continue
+      }
+      if (frame.round === 1) {
+        // In Go: sub = out
+        frame.round = 2
+        frame.lensub = frame.lenout
+        frame.lenout = 0
+        frame.start = 0
+        frame.i = 0
+        continue
+      }
+
+      // No prefixes are left to factor at this level.
+      let lensub = this.factorRound3(frame.array, frame.lenout)
+      lensub = Parser.factorRound4(frame.array, lensub)
+      const out = frame.array.slice(0, lensub)
+      if (stack.length === 0) {
+        return out
+      }
+
+      // Return to the waiting alternation with the factored form of the run:
+      // prefix(suffix1|suffix2|...)
+      const suffix = this.alternation(frame.alt, out)
+      frame = stack.pop()
+      const re = this.newRegexp(Regexp.Op.CONCAT)
+      re.subs = [frame.prefix, suffix]
+      frame.prefix = null
+      frame.array[frame.lenout++] = re
+    }
+  }
+
+  // factorFrame returns the state of factor for the alternation list array,
+  // which belongs to the ALTERNATE node alt (null for the list factor was
+  // called with).
+  //
+  // The following code is subtle, because it's a literal JS
+  // translation of code that makes clever use of Go "slices".
+  // A slice is a triple (array, offset, length), and the Go
+  // implementation uses two slices, |sub| and |out| backed by the
+  // same array.  In JS, we have to be explicit about all of these
+  // variables, so:
+  //
+  // Go    JS
+  // sub   (array, 0, lensub)
+  // out   (array, 0, lenout)   // (always a prefix of |array|)
+  //
+  // In the comments we'll use the logical notation of go slices, e.g. sub[i]
+  // even though the JS code will read array[i].
+  static factorFrame(array, alt) {
+    return {
+      array,
+      alt,
+      round: 1,
+      lensub: array.length, // = len(sub)
+      lenout: 0, // = len(out)
+      i: 0, // index into sub of the next alternative to look at
+      start: 0, // index into sub of the first alternative of the current run
+      // Round 1: the leading literal string common to the current run.
+      // Note: (str, strlen) is like a Go slice onto a prefix of some Regexp's
+      // runes array (hence offset=0).
+      str: null,
+      strlen: 0,
+      strflags: 0,
+      // Round 2: the leading regexp common to the current run.
+      first: null,
+      // The prefix removed from the run whose suffixes are being factored.
+      prefix: null
+    }
+  }
+
+  // factorRound1 continues round 1 of factor: Factor out common literal
+  // prefixes.
+  //
+  // It returns the suffixes of the next run of alternatives that begin with a
+  // common literal string, once that string is removed from them and saved in
+  // f.prefix, or null when the round is over. The caller appends
+  // prefix(suffix1|suffix2|...) to out before it calls again.
+  factorRound1(f) {
+    const array = f.array
+    for (; f.i <= f.lensub; f.i++) {
+      const i = f.i
       // Invariant: the Regexps that were in sub[0:start] have been
       // used or marked for reuse, and the slice space has been reused
       // for out (len <= start).
@@ -1089,9 +1418,9 @@ class Parser {
       let istr = null
       let istrlen = 0
       let iflags = 0
-      if (i < lensub) {
+      if (i < f.lensub) {
         // NB, we inlined Go's leadingString() since Java has no pair return.
-        let re = array[s + i]
+        let re = array[i]
         if (re.op === Regexp.Op.CONCAT && re.subs.length > 0) {
           re = re.subs[0]
         }
@@ -1102,16 +1431,16 @@ class Parser {
         }
         // istr is the leading literal string that re begins with.
         // The string refers to storage in re or its children.
-        if (iflags === strflags) {
+        if (iflags === f.strflags) {
           let same = 0
-          while (same < strlen && same < istrlen && str[same] === istr[same]) {
+          while (same < f.strlen && same < istrlen && f.str[same] === istr[same]) {
             same++
           }
 
           if (same > 0) {
             // Matches at least one rune in current range.
             // Keep going around.
-            strlen = same
+            f.strlen = same
             continue
           }
         }
@@ -1121,42 +1450,47 @@ class Parser {
       // does not even begin with str[0].
       //
       // Factor out common string and append factored expression to out.
-      if (i === start) {
+      let suffixes = null
+      if (i === f.start) {
         // Nothing to do - run of length 0.
-      } else if (i === start + 1) {
+      } else if (i === f.start + 1) {
         // Just one: don't bother factoring.
-        array[lenout++] = array[s + start]
+        array[f.lenout++] = array[f.start]
       } else {
         // Construct factored form: prefix(suffix1|suffix2|...)
         const prefix = this.newRegexp(Regexp.Op.LITERAL)
-        prefix.flags = strflags
-        prefix.runes = str.slice(0, strlen)
-        for (let j = start; j < i; j++) {
-          array[s + j] = this.removeLeadingString(array[s + j], strlen)
-          this.checkLimits(array[s + j])
+        prefix.flags = f.strflags
+        prefix.runes = f.str.slice(0, f.strlen)
+        for (let j = f.start; j < i; j++) {
+          array[j] = this.removeLeadingString(array[j], f.strlen)
+          this.forgetLimits(array[j])
         }
-        // Recurse.
-        const suffix = this.collapse(array.slice(s + start, s + i), Regexp.Op.ALTERNATE)
-        const re = this.newRegexp(Regexp.Op.CONCAT)
-        re.subs = [prefix, suffix]
-        array[lenout++] = re
+        f.prefix = prefix
+        suffixes = array.slice(f.start, i)
       }
       // Prepare for next iteration.
-      start = i
-      str = istr
-      strlen = istrlen
-      strflags = iflags
+      f.start = i
+      f.str = istr
+      f.strlen = istrlen
+      f.strflags = iflags
+      if (suffixes !== null) {
+        f.i++
+        return suffixes
+      }
     }
-    // In Go: sub = out
-    lensub = lenout
-    s = 0
-    // Round 2: Factor out common complex prefixes,
-    // just the first piece of each concatenation,
-    // whatever it is.  This is good enough a lot of the time.
-    start = 0
-    lenout = 0
-    let first = null
-    for (let i = 0; i <= lensub; i++) {
+    return null
+  }
+
+  // factorRound2 continues round 2 of factor: Factor out common complex
+  // prefixes, just the first piece of each concatenation, whatever it is.
+  // This is good enough a lot of the time.
+  //
+  // Like factorRound1, it returns the suffixes of the next run, with the
+  // common leading regexp saved in f.prefix, or null when the round is over.
+  factorRound2(f) {
+    const array = f.array
+    for (; f.i <= f.lensub; f.i++) {
+      const i = f.i
       // Invariant: the Regexps that were in sub[0:start] have been
       // used or marked for reuse, and the slice space has been reused
       // for out (lenout <= start).
@@ -1164,15 +1498,15 @@ class Parser {
       // Invariant: sub[start:i] consists of regexps that all begin with
       // ifirst.
       let ifirst = null
-      if (i < lensub) {
-        ifirst = Parser.leadingRegexp(array[s + i])
+      if (i < f.lensub) {
+        ifirst = Parser.leadingRegexp(array[i])
         if (
-          first !== null &&
-          first.equals(ifirst) &&
-          (Parser.isCharClass(first) ||
-            (first.op === Regexp.Op.REPEAT &&
-              first.min === first.max &&
-              Parser.isCharClass(first.subs[0])))
+          f.first !== null &&
+          f.first.equals(ifirst) &&
+          (Parser.isCharClass(f.first) ||
+            (f.first.op === Regexp.Op.REPEAT &&
+              f.first.min === f.first.max &&
+              Parser.isCharClass(f.first.subs[0])))
         ) {
           continue
         }
@@ -1181,35 +1515,39 @@ class Parser {
       // sub[start:i] all begin with first but sub[i] does not.
       //
       // Factor out common regexp and append factored expression to out.
-      if (i === start) {
+      let suffixes = null
+      if (i === f.start) {
         // Nothing to do - run of length 0.
-      } else if (i === start + 1) {
+      } else if (i === f.start + 1) {
         // Just one: don't bother factoring.
-        array[lenout++] = array[s + start]
+        array[f.lenout++] = array[f.start]
       } else {
         // Construct factored form: prefix(suffix1|suffix2|...)
-        const prefix = first
-        for (let j = start; j < i; j++) {
-          const reuse = j !== start // prefix came from sub[start]
-          array[s + j] = this.removeLeadingRegexp(array[s + j], reuse)
-          this.checkLimits(array[s + j])
+        for (let j = f.start; j < i; j++) {
+          const reuse = j !== f.start // prefix came from sub[start]
+          array[j] = this.removeLeadingRegexp(array[j], reuse)
+          this.forgetLimits(array[j])
         }
-        // recurse
-        const suffix = this.collapse(array.slice(s + start, s + i), Regexp.Op.ALTERNATE)
-        const re = this.newRegexp(Regexp.Op.CONCAT)
-        re.subs = [prefix, suffix]
-        array[lenout++] = re
+        f.prefix = f.first
+        suffixes = array.slice(f.start, i)
       }
       // Prepare for next iteration.
-      start = i
-      first = ifirst
+      f.start = i
+      f.first = ifirst
+      if (suffixes !== null) {
+        f.i++
+        return suffixes
+      }
     }
-    // In Go: sub = out
-    lensub = lenout
-    s = 0
-    // Round 3: Collapse runs of single literals into character classes.
-    start = 0
-    lenout = 0
+    return null
+  }
+
+  // factorRound3 is round 3 of factor: Collapse runs of single literals into
+  // character classes. It rewrites sub = array[0:lensub] in place and returns
+  // the new length.
+  factorRound3(array, lensub) {
+    let start = 0
+    let lenout = 0
     for (let i = 0; i <= lensub; i++) {
       // Invariant: the Regexps that were in sub[0:start] have been
       // used or marked for reuse, and the slice space has been reused
@@ -1217,7 +1555,7 @@ class Parser {
       //
       // Invariant: sub[start:i] consists of regexps that are either
       // literal runes or character classes.
-      if (i < lensub && Parser.isCharClass(array[s + i])) {
+      if (i < lensub && Parser.isCharClass(array[i])) {
         continue
       }
       // sub[i] is not a char or char class;
@@ -1226,14 +1564,14 @@ class Parser {
         // Nothing to do - run of length 0.
       } else if (i === start + 1) {
         // Just one: don't bother factoring.
-        array[lenout++] = array[s + start]
+        array[lenout++] = array[start]
       } else {
         // Make new char class.
         // Start with most complex regexp in sub[start].
         let max = start
         for (let j = start + 1; j < i; j++) {
-          const subMax = array[s + max]
-          const subJ = array[s + j]
+          const subMax = array[max]
+          const subJ = array[j]
           if (
             subMax.op < subJ.op ||
             (subMax.op === subJ.op &&
@@ -1244,42 +1582,41 @@ class Parser {
           }
         }
         // swap sub[start], sub[max].
-        const tmp = array[s + start]
-        array[s + start] = array[s + max]
-        array[s + max] = tmp
+        const tmp = array[start]
+        array[start] = array[max]
+        array[max] = tmp
         for (let j = start + 1; j < i; j++) {
-          Parser.mergeCharClass(array[s + start], array[s + j])
-          this.reuse(array[s + j])
+          Parser.mergeCharClass(array[start], array[j])
+          this.reuse(array[j])
         }
-        this.cleanAlt(array[s + start])
-        array[lenout++] = array[s + start]
+        this.cleanAlt(array[start])
+        array[lenout++] = array[start]
       }
       // ... and then emit sub[i].
       if (i < lensub) {
-        array[lenout++] = array[s + i]
+        array[lenout++] = array[i]
       }
       start = i + 1
     }
-    // In Go: sub = out
-    lensub = lenout
-    s = 0
-    // Round 4: Collapse runs of empty matches into a single empty match.
-    start = 0
-    lenout = 0
+    return lenout
+  }
+
+  // factorRound4 is round 4 of factor: Collapse runs of empty matches into a
+  // single empty match. It rewrites sub = array[0:lensub] in place and returns
+  // the new length.
+  static factorRound4(array, lensub) {
+    let lenout = 0
     for (let i = 0; i < lensub; ++i) {
       if (
         i + 1 < lensub &&
-        array[s + i].op === Regexp.Op.EMPTY_MATCH &&
-        array[s + i + 1].op === Regexp.Op.EMPTY_MATCH
+        array[i].op === Regexp.Op.EMPTY_MATCH &&
+        array[i + 1].op === Regexp.Op.EMPTY_MATCH
       ) {
         continue
       }
-      array[lenout++] = array[s + i]
+      array[lenout++] = array[i]
     }
-    // In Go: sub = out
-    lensub = lenout
-    s = 0
-    return array.slice(s, lensub)
+    return lenout
   }
 
   // removeLeadingString removes the first n leading runes
@@ -1313,7 +1650,20 @@ class Parser {
       return re
     }
     if (re.op === Regexp.Op.LITERAL) {
-      re.runes = re.runes.slice(n, re.runes.length)
+      // In Go: re.Rune = re.Rune[:copy(re.Rune, re.Rune[n:])]
+      // What is left of the runes is a view of the same storage, like a Go
+      // slice, not a copy of it: factor shortens the same literal once per
+      // level, and copying the rest each time would cost levels x length.
+      // Nothing else refers to this storage, and maybeConcat copies a literal
+      // that is not in a growable array before it appends to it.
+      if (!(re.runes instanceof Int32Array)) {
+        re.runes = new Int32Array(re.runes)
+      }
+      re.runes = re.runes.subarray(n)
+      // re is shorter than when it was measured (see forget). The caller does
+      // the same for the regexp it gets back, which may be a concatenation
+      // that begins with re.
+      this.forget(re)
       if (re.runes.length === 0) {
         re.op = Regexp.Op.EMPTY_MATCH
       }
@@ -1386,7 +1736,7 @@ class Parser {
               this.parsePerlFlags(t)
               break
             }
-            this.op(Regexp.Op.LEFT_PAREN).cap = ++this.numCap
+            this.leftParen().cap = ++this.numCap
             t.skip(1) // '('
             break
           case Codepoint.CODES['|']:
@@ -1595,7 +1945,7 @@ class Parser {
         throw new RE2JSSyntaxException(Parser.ERR_INVALID_NAMED_CAPTURE, s.substring(0, end + 1)) // "(?P<name>" or "(?<name>"
       }
       // Like ordinary capture, but named.
-      const re = this.op(Regexp.Op.LEFT_PAREN)
+      const re = this.leftParen()
       re.cap = ++this.numCap
       if (this.namedGroups[name]) {
         throw new RE2JSSyntaxException(Parser.ERR_DUPLICATE_NAMED_CAPTURE, name)
@@ -1652,7 +2002,7 @@ class Parser {
             }
             if (c === Codepoint.CODES[':']) {
               // Open new group
-              this.op(Regexp.Op.LEFT_PAREN)
+              this.leftParen()
             }
             this.flags = flags
             return
@@ -1668,17 +2018,15 @@ class Parser {
 
   // Lookbehinds parsing
   parsePosLookBehind() {
-    const re = this.newRegexp(Regexp.Op.LEFT_PAREN)
-    re.flags = this.flags
+    const re = this.leftParen()
     re.lb = ++this.nlb
-    return this.push(re)
+    return re
   }
 
   parseNegLookBehind() {
-    const re = this.newRegexp(Regexp.Op.LEFT_PAREN)
-    re.flags = this.flags
+    const re = this.leftParen()
     re.lb = -++this.nlb
-    return this.push(re)
+    return re
   }
 
   // parseVerticalBar handles a | in the input.
@@ -1754,6 +2102,7 @@ class Parser {
     if (re2.op !== Regexp.Op.LEFT_PAREN) {
       throw new RE2JSSyntaxException(Parser.ERR_UNEXPECTED_PAREN, this.wholeRegexp)
     }
+    this.groupDepth--
     // Restore flags at time of paren.
     this.flags = re2.flags
 
@@ -1769,17 +2118,21 @@ class Parser {
         re2.op = Regexp.Op.NLB
       }
       re2.subs = [re1]
-      this.push(re2)
+      // re2 was measured as the opening parenthesis it was (see forget).
+      this.forget(re2)
+      this.repush(re2)
       return
     }
 
     if (re2.cap === 0) {
       // Just for grouping.
-      this.push(re1)
+      this.repush(re1)
     } else {
       re2.op = Regexp.Op.CAPTURE
       re2.subs = [re1]
-      this.push(re2)
+      // re2 was measured as the opening parenthesis it was (see forget).
+      this.forget(re2)
+      this.repush(re2)
     }
   }
 

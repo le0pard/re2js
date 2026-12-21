@@ -196,7 +196,18 @@ describe('RE2JS Stability and Anti-ReDoS Guarantees', () => {
     })
 
     it('nested non-capturing groups and parentheses', () => {
-      assertLinearParse((n) => `${'(?:'.repeat(n)}a${')'.repeat(n)}`, 10000)
+      // n groups, nested as deep as groups may nest (Parser.MAX_GROUP_DEPTH), one nest after
+      // the other
+      const nest = `${'(?:'.repeat(250)}a${')'.repeat(250)}`
+      assertLinearParse((n) => nest.repeat(n / 250), 10000)
+    })
+
+    it('groups nested deeper than the limit are rejected at once', () => {
+      for (const n of [251, 100000]) {
+        expect(() => Parser.parse(`${'(?:'.repeat(n)}a${')'.repeat(n)}`, RE2Flags.PERL)).toThrow(
+          Parser.ERR_NESTING_DEPTH
+        )
+      }
     })
 
     it('a long literal', () => {
@@ -230,20 +241,35 @@ describe('RE2JS Stability and Anti-ReDoS Guarantees', () => {
   })
 
   describe('Compile-time walks are not limited by the JS stack', () => {
-    // The parser bounds nesting at 1000 levels, but Simplify expands x{n,m} into one nesting
-    // level per optional copy, so a pattern that passes every parser check can be ~3000 levels
-    // deep. Simplify, the compiler and the prefilter builder walk it without recursion.
+    // The parser bounds groups at 250 levels and the tree at a height of 1000, but Simplify
+    // expands x{n,m} into one nesting level per optional copy, so a pattern that passes every
+    // parser check can be ~3000 levels deep. Simplify, the compiler and the prefilter builder
+    // walk it without recursion.
     it('deeply nested groups around a wide counted repetition', () => {
-      const re = RE2JS.compile(`${'('.repeat(998)}x{1,1000}${')'.repeat(998)}`)
+      // ((((x{1,1000}|z)|z)|z)|z): two levels of the tree per group
+      const re = RE2JS.compile(`${'('.repeat(249)}x{1,1000}${'|z)'.repeat(249)}`)
       const m = re.matcher('x'.repeat(1000))
       expect(m.matches()).toBe(true)
-      expect(m.group(998)).toBe('x'.repeat(1000))
+      expect(m.group(249)).toBe('x'.repeat(1000))
+      expect(m.group(1)).toBe('x'.repeat(1000))
+      expect(re.matcher('z').matches()).toBe(true)
       expect(re.matcher('x'.repeat(1001)).matches()).toBe(false)
       expect(re.matcher('').matches()).toBe(false)
     })
 
+    it('a tree as high as the parser allows around a wide counted repetition', () => {
+      // (a|b(a|b(...x{1,1000}...)*)*)*: four levels per group, about 1000 in all, and the
+      // repetition adds 2000 more
+      const re = RE2JS.compile(`${'(a|b'.repeat(249)}x{1,1000}${')*'.repeat(249)}`)
+      expect(re.matcher('').matches()).toBe(true)
+      expect(re.matcher('aab').matches()).toBe(true)
+      expect(re.matcher(`${'b'.repeat(249)}${'x'.repeat(1000)}`).matches()).toBe(true)
+      expect(re.matcher(`${'b'.repeat(249)}${'x'.repeat(1001)}`).matches()).toBe(false)
+      expect(re.matcher('c').matches()).toBe(false)
+    })
+
     it('a counted repetition with an optional body at full width', () => {
-      const re = RE2JS.compile(`${'('.repeat(998)}x{0,1000}${')'.repeat(998)}`)
+      const re = RE2JS.compile(`${'('.repeat(249)}x{0,1000}${'|z)'.repeat(249)}`)
       expect(re.matcher('').matches()).toBe(true)
       expect(re.matcher('x'.repeat(1000)).matches()).toBe(true)
       expect(re.matcher('x'.repeat(1001)).matches()).toBe(false)
@@ -251,18 +277,18 @@ describe('RE2JS Stability and Anti-ReDoS Guarantees', () => {
 
     it('deeply nested alternations around a counted repetition', () => {
       // (?:a|b(?:a|b(?:...(?:a|bx{1,1000})...))): each level matches 'a' or 'b' then the next
-      const re = RE2JS.compile(`${'(?:a|b'.repeat(499)}x{1,1000}${')'.repeat(499)}`)
+      const re = RE2JS.compile(`${'(?:a|b'.repeat(249)}x{1,1000}${')'.repeat(249)}`)
       expect(re.test('a')).toBe(true)
       expect(re.test('ba')).toBe(true)
-      expect(re.test(`${'b'.repeat(499)}xxx`)).toBe(true)
+      expect(re.test(`${'b'.repeat(249)}xxx`)).toBe(true)
       expect(re.test('c')).toBe(false)
-      expect(re.matcher(`${'b'.repeat(499)}xxx`).matches()).toBe(true)
-      expect(re.matcher('b'.repeat(499)).matches()).toBe(false)
+      expect(re.matcher(`${'b'.repeat(249)}xxx`).matches()).toBe(true)
+      expect(re.matcher('b'.repeat(249)).matches()).toBe(false)
     })
 
     it('deeply nested lookbehinds around a counted repetition', () => {
       const re = RE2JS.compile(
-        `${'(?<='.repeat(500)}x{1,1000}${')'.repeat(500)}y`,
+        `${'(?<='.repeat(250)}x{1,1000}${')'.repeat(250)}y`,
         RE2JS.LOOKBEHINDS
       )
       expect(re.test('xy')).toBe(true)
@@ -270,10 +296,10 @@ describe('RE2JS Stability and Anti-ReDoS Guarantees', () => {
     })
 
     it('deeply nested literal alternations build their prefilter', () => {
-      // Two parse levels per repetition, so 450 stays within the 1000-level limit
-      const re = RE2JS.compile(`${'(?:foo|bar'.repeat(450)}baz${')'.repeat(450)}`)
+      // as deep as groups may nest
+      const re = RE2JS.compile(`${'(?:foo|bar'.repeat(250)}baz${')'.repeat(250)}`)
       expect(re.test('foo')).toBe(true)
-      expect(re.test(`${'bar'.repeat(450)}baz`)).toBe(true)
+      expect(re.test(`${'bar'.repeat(250)}baz`)).toBe(true)
       expect(re.test('zzz')).toBe(false)
     })
   })
