@@ -587,21 +587,39 @@ class Parser {
     return re
   }
 
-  // reuse puts re on the free list, from which newRegexp takes it again.
+  // forget drops the size and the height recorded for re.
   //
-  // What is recorded about re describes the regexp it was, so both records are
-  // dropped here. Go drops only the height. The size would then stay with the
-  // node in its next life: a small node recycled as the alternation of large
-  // suffixes that factor builds kept its small size, calcSize trusted it, and
-  // an alternation several times over MAX_SIZE passed the check; a large node
-  // recycled as a small one made a regexp under the limit look too large.
-  reuse(re) {
+  // calcSize and calcHeight measure a regexp once and then answer from the
+  // record: the size of a regexp is the sum of the recorded sizes of its
+  // subexpressions. A record is therefore only good for as long as the regexp
+  // it describes stays as it is. Whatever changes a regexp that may have been
+  // measured (gives it more or fewer runes or subexpressions, or another life
+  // through the free list) must forget it here, and it is measured again
+  // the next time a regexp that contains it is checked.
+  //
+  // Go keeps the size on record in two places where the regexp changes, and
+  // both let a pattern past MAX_SIZE:
+  //  - reuse drops only the height. A small node recycled as the alternation
+  //    of large suffixes that factor builds kept its small size, and an
+  //    alternation several times over the limit passed the check (while a
+  //    large node recycled as a small one made a regexp under the limit look
+  //    too large).
+  //  - maybeConcat appends to a literal that was measured when it had one
+  //    rune. With size tracking already on, (?:aaa...a.){1000} counted the
+  //    literal as 1 whatever its length.
+  forget(re) {
     if (this.height !== null) {
       this.height.delete(re)
     }
     if (this.size !== null) {
       this.size.delete(re)
     }
+  }
+
+  // reuse puts re on the free list, from which newRegexp takes it again as a
+  // different regexp.
+  reuse(re) {
+    this.forget(re)
     if (re.subs !== null && re.subs.length > 0) {
       re.subs[0] = this.free
     }
@@ -631,12 +649,9 @@ class Parser {
   // the regexp that contains it is checked. No runes are added by factor, so
   // the rune count is not looked at.
   forgetLimits(re) {
-    if (this.tracksSize(re)) {
-      this.size.delete(re)
-    }
-    if (this.tracksHeight()) {
-      this.height.delete(re)
-    }
+    this.tracksSize(re)
+    this.tracksHeight()
+    this.forget(re)
   }
 
   checkSize(re) {
@@ -924,10 +939,13 @@ class Parser {
     for (let i = 0; i < re1.runes.length; i++) {
       re2.runes.push(re1.runes[i])
     }
+    // re2 is longer than when it was measured (see forget).
+    this.forget(re2)
     // Reuse re1 if possible.
     if (r >= 0) {
       re1.runes = [r]
       re1.flags = flags
+      this.forget(re1)
       return true
     }
     this.pop()
@@ -1527,6 +1545,10 @@ class Parser {
         re.runes = new Int32Array(re.runes)
       }
       re.runes = re.runes.subarray(n)
+      // re is shorter than when it was measured (see forget). The caller does
+      // the same for the regexp it gets back, which may be a concatenation
+      // that begins with re.
+      this.forget(re)
       if (re.runes.length === 0) {
         re.op = Regexp.Op.EMPTY_MATCH
       }

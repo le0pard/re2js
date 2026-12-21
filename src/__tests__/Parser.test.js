@@ -2,6 +2,7 @@ import { expect, describe, it } from 'vitest'
 import { RE2Flags } from '../RE2Flags.js'
 import { RE2JSSyntaxException } from '../exceptions.js'
 import { Parser } from '../Parser.js'
+import { RE2JS } from '../index.js'
 import { Regexp } from '../Regexp.js'
 import { Unicode } from '../Unicode.js'
 import { dumpRegexp, mkCharClass } from '../__utils__/parser.js'
@@ -822,6 +823,191 @@ describe('size limit and recycled nodes', () => {
     const big = (c1, c2) => `(?:${blocks(c1, 300)}|${blocks(c2, 300)})`
     const pattern = `(?:x${big('b', 'c')}|x${big('d', 'e')}|y(?:f|gg)|y(?:h|ii)|y(?:j|kk))`
     expect(() => Parser.parse(pattern, RE2Flags.PERL)).not.toThrow()
+  })
+})
+
+// The parser measures a regexp once and then answers from its record; the size of a regexp is
+// the sum of the recorded sizes of its subexpressions. A record that outlives a change of the
+// regexp it describes makes the size limit wrong, in either direction. See Parser.forget().
+describe('size limit and literals that grow', () => {
+  // (?:aaa...a.){1000} takes 1000 * (length + 1) instructions
+  const repeated = (length) => `(?:${'a'.repeat(length)}.){1000}`
+  // Two repeats of 1000 make the parser record sizes from the start (and take 2000 themselves)
+  const TRACKED = 'y{1000}y{1000}'
+
+  it('has the limit this test assumes', () => {
+    expect(Parser.MAX_SIZE).toBe(1398101)
+  })
+
+  it('counts a literal at its full length when sizes are recorded from the start', () => {
+    // The literal is measured when its first rune is pushed; the rest is appended afterwards.
+    expect(() => Parser.parse(TRACKED + repeated(1395), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(TRACKED + repeated(1396), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    expect(() => Parser.parse(TRACKED + repeated(10000), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('applies the same limit when sizes are recorded only from the repeat on', () => {
+    expect(() => Parser.parse(repeated(1397), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(repeated(1398), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    expect(() => Parser.parse(repeated(10000), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('counts every literal of the repeated expression', () => {
+    const two = (length) => `(?:${'a'.repeat(length)}.${'b'.repeat(length)}.){1000}`
+    expect(() => Parser.parse(TRACKED + two(697), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(TRACKED + two(698), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    expect(() => Parser.parse(TRACKED + two(5000), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('counts a literal that comes out of a group and is then appended to', () => {
+    // (?:aaa) is pushed again as one literal of several runes, and b is appended to it
+    const grouped = (length) => `(?:(?:${'a'.repeat(length)})b.){1000}`
+    expect(() => Parser.parse(TRACKED + grouped(1394), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(TRACKED + grouped(1395), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    expect(() => Parser.parse(TRACKED + grouped(10000), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('counts case-insensitive literals the same way', () => {
+    const folded = (length) => `(?i:(?:${'k'.repeat(length)}.){1000})`
+    expect(() => Parser.parse(TRACKED + folded(1395), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(TRACKED + folded(1396), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('refuses to compile what the parser used to let through', () => {
+    // 10 KB that compiled into 10,003,002 instructions
+    expect(() => RE2JS.compile(TRACKED + repeated(10000))).toThrow(RE2JSSyntaxException)
+  })
+})
+
+describe('recorded sizes and heights', () => {
+  // Parses pattern with sizes recorded from the first regexp on, and returns the records of
+  // the regexps of the result that differ from a fresh measurement of the same regexps.
+  const staleRecords = (pattern, flags = RE2Flags.PERL | RE2Flags.LOOKBEHIND) => {
+    const parser = new Parser(pattern, flags)
+    parser.size = new Map()
+    const re = parser.parseInternal()
+
+    const fresh = new Parser('', flags)
+    fresh.calcSize(re, true)
+    fresh.calcHeight(re, true)
+    const stale = []
+    for (const [node, size] of fresh.size) {
+      if (parser.size.has(node) && parser.size.get(node) !== size) {
+        stale.push(`size ${parser.size.get(node)}, is ${size}: ${dumpRegexp(node)}`)
+      }
+    }
+    for (const [node, height] of fresh.height) {
+      if (parser.height !== null && parser.height.has(node) && parser.height.get(node) !== height) {
+        stale.push(`height ${parser.height.get(node)}, is ${height}: ${dumpRegexp(node)}`)
+      }
+    }
+    // the result itself is always measured: it is the last regexp pushed
+    if (parser.size.get(re) !== fresh.size.get(re)) {
+      stale.push(`result: size ${parser.size.get(re)}, is ${fresh.size.get(re)}`)
+    }
+    return stale
+  }
+  // More regexps than MAX_HEIGHT, so that heights are recorded too
+  const PAD = 'q.'.repeat(520)
+
+  it.each([
+    ['a literal that grows', 'abcdef'],
+    ['a literal that grows next to other regexps', 'c(ab).a(ab)(?i:a)K[ab]$\\Qa.b\\Eaab'],
+    ['a literal that grows inside a repeat', '(?:abc.){3}(?:de)*'],
+    ['a literal out of a group that is appended to', '(?:abc)de(?:fg)h.'],
+    ['literals with different case folding', '(?i:ab)cd(?i)ef'],
+    ['a literal prefix removed from literals', 'abcd|abef|abgh'],
+    ['a literal prefix removed from concatenations', 'abc.x|abd.y|abe*'],
+    ['a literal prefix removed one rune per level', 'ab|aab|aaab|aaaab'],
+    ['a leading regexp removed from concatenations', '..x|..y|.z'],
+    ['a recycled leading regexp', '[ab]{2}x{9}|[ab]{2}y{9}|[ab]{2}z'],
+    ['hoisted alternations and concatenations', '(?:a|bc|(?:d|ef))(?:gh(?:ij))|k'],
+    ['classes merged from literals', 'a|b|c|[d-f]|.'],
+    ['empty alternatives', 'ab|ab|abc||'],
+    ['groups, captures and lookbehinds', '(a)(?:(b)|(?<=cd)e)(?<!f)g'],
+    ['found by fuzzing', 'aa*(?i:a)b|(a)aabAb?(ab)'],
+    [
+      'found by fuzzing, nested',
+      '(?:.(?:ab).ba(?:abcabc|abc|abcabcb\\dx{2,3}(?:abc)|abcxyz$é\\b)*xyza{2})*(a)a.{3}aba{2}'
+    ]
+  ])('are those of the regexps as they ended up: %s', (_name, pattern) => {
+    expect(staleRecords(pattern)).toEqual([])
+    expect(staleRecords(PAD + pattern)).toEqual([])
+    // as alternatives that begin alike, next to a third one
+    expect(staleRecords(`w(?:${pattern})x|w(?:${pattern})y|${PAD}`)).toEqual([])
+  })
+
+  it('are those of the regexps as they ended up, for random patterns', () => {
+    // A fixed seed: the test is the same on every run and machine
+    let seed = 20261221
+    const random = () => {
+      seed = (seed + 0x6d2b79f5) >>> 0
+      let t = seed
+      t = Math.imul(t ^ (t >>> 15), t | 1)
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+    const pick = (list) => list[Math.floor(random() * list.length)]
+    const atoms = [
+      'a',
+      'a',
+      'b',
+      'ab',
+      'abc',
+      'aab',
+      'A',
+      '.',
+      '[ab]',
+      '\\d',
+      '(?i:ab)',
+      'a*',
+      'b?'
+    ]
+    atoms.push(
+      '[ab]{2}',
+      '.{3}',
+      'a{2}',
+      '$',
+      '(a)',
+      '(ab)',
+      '(?:ab)',
+      '(?:)',
+      'x{2,3}',
+      '(?:ab|cd)'
+    )
+    const sequence = (depth) => {
+      let s = ''
+      for (let n = Math.floor(random() * 6); n > 0; n--) {
+        s += depth > 0 && random() < 0.15 ? group(depth - 1) : pick(atoms)
+      }
+      return s
+    }
+    const alternation = (depth) => {
+      const shared = random() < 0.6 ? sequence(0) : ''
+      const parts = []
+      for (let n = 1 + Math.floor(random() * 5); n > 0; n--) {
+        parts.push((random() < 0.7 ? shared : '') + sequence(depth))
+      }
+      return parts.join('|')
+    }
+    const group = (depth) =>
+      `${pick(['(?:', '(', '(?i:', '(?<='])}${alternation(depth)})${pick(['', '', '*', '?', '{2}'])}`
+
+    let parsed = 0
+    for (let i = 0; i < 3000; i++) {
+      const pattern = (i % 4 === 0 ? PAD : '') + alternation(3)
+      let stale
+      try {
+        stale = staleRecords(pattern)
+      } catch (e) {
+        // an invalid pattern, for example a capture inside a lookbehind
+        expect(e).toBeInstanceOf(RE2JSSyntaxException)
+        continue
+      }
+      parsed++
+      expect(stale, pattern).toEqual([])
+    }
+    expect(parsed).toBeGreaterThan(1500)
   })
 })
 
