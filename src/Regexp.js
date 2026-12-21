@@ -288,92 +288,131 @@ export class Regexp {
   }
 
   // equals() returns true if this and that have identical structure.
-  // The pairs of subexpressions still to compare wait on an explicit stack
-  // rather than in recursive calls, for the same reason as in maxCap().
+  // Like Go's Equal it compares a regexp before its subexpressions and those from left to
+  // right, and stops at the first difference; factoring relies on that to tell alternatives
+  // apart by how they begin. The regexps whose subexpressions are being compared wait on an
+  // explicit stack rather than in recursive calls, for the same reason as in maxCap().
   equals(that) {
-    const stack = [this, that]
-    while (stack.length > 0) {
-      const y = stack.pop()
-      const x = stack.pop()
-      if (!(y !== null && y instanceof Regexp)) {
-        return false
+    const xs = [this]
+    const ys = [that]
+    const next = [-1] // index of the next pair of subexpressions; -1 before the regexps themselves
+    while (xs.length > 0) {
+      const top = xs.length - 1
+      const x = xs[top]
+      const y = ys[top]
+      if (next[top] < 0) {
+        if (!Regexp.sameNode(x, y)) {
+          return false
+        }
+        next[top] = 0
       }
-      if (x.op !== y.op) {
-        return false
+      const i = next[top]
+      if (i < Regexp.comparedSubs(x)) {
+        next[top] = i + 1
+        xs.push(x.subs[i])
+        ys.push(y.subs[i])
+        next.push(-1)
+        continue
       }
-      switch (x.op) {
-        case Regexp.Op.END_TEXT: {
-          if ((x.flags & RE2Flags.WAS_DOLLAR) !== (y.flags & RE2Flags.WAS_DOLLAR)) {
-            return false
-          }
+      xs.pop()
+      ys.pop()
+      next.pop()
+    }
+    return true
+  }
+
+  // comparedSubs returns how many subexpressions of re equals() compares.
+  static comparedSubs(re) {
+    switch (re.op) {
+      case Regexp.Op.ALTERNATE:
+      case Regexp.Op.CONCAT:
+        return re.subs.length
+      case Regexp.Op.STAR:
+      case Regexp.Op.PLUS:
+      case Regexp.Op.QUEST:
+      case Regexp.Op.REPEAT:
+      case Regexp.Op.CAPTURE:
+      case Regexp.Op.PLB:
+      case Regexp.Op.NLB:
+        return 1
+    }
+    return 0
+  }
+
+  // sameNode reports whether x and y are the same kind of regexp with the same attributes
+  // and the same number of subexpressions. It does not look into the subexpressions.
+  static sameNode(x, y) {
+    if (!(y !== null && y instanceof Regexp)) {
+      return false
+    }
+    if (x.op !== y.op) {
+      return false
+    }
+    switch (x.op) {
+      case Regexp.Op.END_TEXT: {
+        if ((x.flags & RE2Flags.WAS_DOLLAR) !== (y.flags & RE2Flags.WAS_DOLLAR)) {
+          return false
+        }
+        break
+      }
+      case Regexp.Op.LITERAL:
+      case Regexp.Op.CHAR_CLASS: {
+        if ((x.flags & RE2Flags.FOLD_CASE) !== (y.flags & RE2Flags.FOLD_CASE)) {
+          return false
+        }
+        if (x.runes === null && y.runes === null) {
           break
         }
-        case Regexp.Op.LITERAL:
-        case Regexp.Op.CHAR_CLASS: {
-          if ((x.flags & RE2Flags.FOLD_CASE) !== (y.flags & RE2Flags.FOLD_CASE)) {
-            return false
-          }
-          if (x.runes === null && y.runes === null) {
-            break
-          }
-          if (x.runes === null || y.runes === null) {
-            return false
-          }
-          if (x.runes.length !== y.runes.length) {
-            return false
-          }
-          for (let i = 0; i < x.runes.length; i++) {
-            if (x.runes[i] !== y.runes[i]) {
-              return false
-            }
-          }
-          break
+        if (x.runes === null || y.runes === null) {
+          return false
         }
-        case Regexp.Op.ALTERNATE:
-        case Regexp.Op.CONCAT: {
-          if (x.subs.length !== y.subs.length) {
+        if (x.runes.length !== y.runes.length) {
+          return false
+        }
+        for (let i = 0; i < x.runes.length; i++) {
+          if (x.runes[i] !== y.runes[i]) {
             return false
           }
-          for (let i = 0; i < x.subs.length; ++i) {
-            stack.push(x.subs[i], y.subs[i])
-          }
-          break
         }
-        case Regexp.Op.STAR:
-        case Regexp.Op.PLUS:
-        case Regexp.Op.QUEST: {
-          if ((x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY)) {
-            return false
-          }
-          stack.push(x.subs[0], y.subs[0])
-          break
+        break
+      }
+      case Regexp.Op.ALTERNATE:
+      case Regexp.Op.CONCAT: {
+        if (x.subs.length !== y.subs.length) {
+          return false
         }
-        case Regexp.Op.REPEAT: {
-          if (
-            (x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY) ||
-            x.min !== y.min ||
-            x.max !== y.max
-          ) {
-            return false
-          }
-          stack.push(x.subs[0], y.subs[0])
-          break
+        break
+      }
+      case Regexp.Op.STAR:
+      case Regexp.Op.PLUS:
+      case Regexp.Op.QUEST: {
+        if ((x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY)) {
+          return false
         }
-        case Regexp.Op.CAPTURE: {
-          if (x.cap !== y.cap || (x.name === null ? y.name !== null : x.name !== y.name)) {
-            return false
-          }
-          stack.push(x.subs[0], y.subs[0])
-          break
+        break
+      }
+      case Regexp.Op.REPEAT: {
+        if (
+          (x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY) ||
+          x.min !== y.min ||
+          x.max !== y.max
+        ) {
+          return false
         }
-        case Regexp.Op.PLB:
-        case Regexp.Op.NLB: {
-          if (x.lb !== y.lb) {
-            return false
-          }
-          stack.push(x.subs[0], y.subs[0])
-          break
+        break
+      }
+      case Regexp.Op.CAPTURE: {
+        if (x.cap !== y.cap || (x.name === null ? y.name !== null : x.name !== y.name)) {
+          return false
         }
+        break
+      }
+      case Regexp.Op.PLB:
+      case Regexp.Op.NLB: {
+        if (x.lb !== y.lb) {
+          return false
+        }
+        break
       }
     }
     return true

@@ -587,9 +587,20 @@ class Parser {
     return re
   }
 
+  // reuse puts re on the free list, from which newRegexp takes it again.
+  //
+  // What is recorded about re describes the regexp it was, so both records are
+  // dropped here. Go drops only the height. The size would then stay with the
+  // node in its next life: a small node recycled as the alternation of large
+  // suffixes that factor builds kept its small size, calcSize trusted it, and
+  // an alternation several times over MAX_SIZE passed the check; a large node
+  // recycled as a small one made a regexp under the limit look too large.
   reuse(re) {
-    if (this.height !== null && this.height.has(re)) {
+    if (this.height !== null) {
       this.height.delete(re)
+    }
+    if (this.size !== null) {
+      this.size.delete(re)
     }
     if (re.subs !== null && re.subs.length > 0) {
       re.subs[0] = this.free

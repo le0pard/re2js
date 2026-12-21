@@ -759,6 +759,72 @@ describe('cost of factoring', () => {
   })
 })
 
+describe('Regexp.equals order', () => {
+  // Counts the regexps equals() looks at. Factoring calls it on every pair of neighbouring
+  // alternatives, so it has to stop at the first difference, reading from the left.
+  const compared = (a, b) => {
+    const { sameNode } = Regexp
+    let calls = 0
+    Regexp.sameNode = (x, y) => {
+      calls++
+      return sameNode(x, y)
+    }
+    try {
+      return [Parser.parse(a, RE2Flags.PERL).equals(Parser.parse(b, RE2Flags.PERL)), calls]
+    } finally {
+      Regexp.sameNode = sameNode
+    }
+  }
+  const run = '.\\d'.repeat(300) // 600 subexpressions
+
+  it('stops at a difference in the first subexpression', () => {
+    // the concatenations, then their first subexpressions
+    expect(compared(`[ab]${run}`, `[cd]${run}`)).toEqual([false, 2])
+    expect(compared(`(?:[ab]${run})*z`, `(?:[cd]${run})*z`)).toEqual([false, 4])
+  })
+
+  it('compares from left to right up to a difference in the last subexpression', () => {
+    expect(compared(`${run}[ab]`, `${run}[cd]`)).toEqual([false, 602])
+  })
+
+  it('compares every regexp once when they are equal', () => {
+    expect(compared(`${run}[ab]`, `${run}[ab]`)).toEqual([true, 602])
+  })
+
+  it('does not look into subexpressions when their number differs', () => {
+    expect(compared(`${run}[ab]`, `${run}`)).toEqual([false, 1])
+  })
+})
+
+// The parser records the size of the regexps it has measured and adds the records up. A record
+// must not outlive the regexp it describes: nodes are recycled through a free list.
+describe('size limit and recycled nodes', () => {
+  const blocks = (c, n) => `${c}{1000}`.repeat(n) // n * 1000 instructions
+
+  it('counts what a recycled node holds now, not what it held before', () => {
+    // Factoring frees the second [ab]{2} (size 2) and builds the alternation of the two
+    // suffixes in the same node. Each suffix is under the limit, the alternation is not.
+    const pattern = (n) => `[ab]{2}${blocks('x', n)}|[ab]{2}${blocks('y', n)}`
+    expect(() => Parser.parse(pattern(699), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(pattern(700), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    expect(() => Parser.parse(pattern(1300), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+
+    const six = Array.from(
+      { length: 6 },
+      (_, i) => `[ab]{2}${blocks(String.fromCharCode(0x68 + i), 1300)}`
+    ).join('|')
+    expect(() => Parser.parse(six, RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+  })
+
+  it('does not count a freed regexp into the node that replaces it', () => {
+    // 1,200,020 instructions, under the limit. The node of a freed 600,000-instruction
+    // alternative is recycled as a small one further on; its old size must not be added.
+    const big = (c1, c2) => `(?:${blocks(c1, 300)}|${blocks(c2, 300)})`
+    const pattern = `(?:x${big('b', 'c')}|x${big('d', 'e')}|y(?:f|gg)|y(?:h|ii)|y(?:j|kk))`
+    expect(() => Parser.parse(pattern, RE2Flags.PERL)).not.toThrow()
+  })
+})
+
 describe('Flag interactions and rewinding', () => {
   it('should parse \\p correctly when PERL_X is disabled but UNICODE_GROUPS is enabled', () => {
     // If the rewind bug is present, the parser will fail to recognize \p{Any}
