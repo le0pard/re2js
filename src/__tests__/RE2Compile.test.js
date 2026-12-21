@@ -164,25 +164,35 @@ describe('compiler instruction budget', () => {
     return null
   }
 
-  it('lets a program have exactly MAX_SIZE instructions', () => {
+  it('compiles every regexp that is within the parser limit', () => {
+    // MAX_SIZE is for the instructions of the regexp; the fail and the match instruction that
+    // every program has come on top (Compiler.FIXED_INSTS).
     withMaxSize(50, () => {
-      // 48 literal instructions, the fail instruction and the match instruction
-      expect(RE2.compile('a'.repeat(48)).prog.numInst()).toBe(50)
-      const error = compileError('a'.repeat(49))
-      expect(error).toBeInstanceOf(RE2JSCompileException)
-      expect(error.message).toEqual(
-        'expression too large: the program needs more than 50 instructions'
-      )
+      expect(RE2.compile('a'.repeat(49)).prog.numInst()).toBe(51)
+      expect(RE2.compile('a'.repeat(50)).prog.numInst()).toBe(52)
+      expect(compileError('a'.repeat(51))).toBeInstanceOf(RE2JSSyntaxException)
     })
+  })
+
+  it('compiles a regexp that is exactly at the real parser limit', () => {
+    // 1398 * 1000 + 101 = 1,398,101 instructions by the estimate, which is exact here
+    const pattern = (last) => `${'a{1000}'.repeat(1398)}a{${last}}`
+    expect(RE2.compile(pattern(101)).prog.numInst()).toBe(Parser.MAX_SIZE + 2)
+    expect(compileError(pattern(102))).toBeInstanceOf(RE2JSSyntaxException)
   })
 
   it('stops a program that the parser did not measure', () => {
     withMaxSize(1000, () => {
       // (a*) is three regexps and four instructions. The parser starts to measure at 1000
-      // regexps; 250 groups stay below that and compile to 1002 instructions.
-      expect(() => Parser.parse('(a*)'.repeat(250), RE2Flags.PERL)).not.toThrow()
-      expect(RE2.compile('(a*)'.repeat(249)).prog.numInst()).toBe(998)
-      expect(compileError('(a*)'.repeat(250))).toBeInstanceOf(RE2JSCompileException)
+      // regexps; 251 groups stay below that.
+      expect(() => Parser.parse('(a*)'.repeat(251), RE2Flags.PERL)).not.toThrow()
+      // 1000 instructions of the regexp, and the two fixed ones
+      expect(RE2.compile('(a*)'.repeat(250)).prog.numInst()).toBe(1002)
+      const error = compileError('(a*)'.repeat(251))
+      expect(error).toBeInstanceOf(RE2JSCompileException)
+      expect(error.message).toEqual(
+        'expression too large: the program needs more than 1000 instructions'
+      )
       expect(compileError('(a*)'.repeat(300))).toBeInstanceOf(RE2JSCompileException)
     })
   })

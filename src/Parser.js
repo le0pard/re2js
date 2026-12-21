@@ -931,6 +931,12 @@ class Parser {
   // 4000 runes was rejected as too large with 20 KB of pattern. Counted once,
   // the number of runes in literals is at most the length of the pattern, as
   // the comment on MAX_RUNES says.
+  //
+  // What the count does not see is a class that swapVerticalBar or factor
+  // merges out of literals: a|c becomes [ac], which holds two runes per range
+  // (more with case folding) where one per literal was counted. That stays
+  // within a small factor of the length of the pattern; the classes that can
+  // be large, such as \pL, are counted in full when they are pushed.
   repush(re) {
     if (re.op === Regexp.Op.CHAR_CLASS && re.runes.length === 2 && re.runes[0] === re.runes[1]) {
       if (this.maybeConcat(re.runes[0], this.flags & ~RE2Flags.FOLD_CASE)) {

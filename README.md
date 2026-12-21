@@ -661,7 +661,7 @@ console.log(RE2JS.compile('(a+b?)').programSize()) // Outputs: 8
 
 ### Limits on patterns
 
-To keep compiling a pattern from an untrusted source cheap, RE2JS rejects patterns that are too deep or too large. Hand-written patterns stay far below these limits.
+To bound the cost of compiling a pattern from an untrusted source, RE2JS rejects patterns that are too deep or too large. Hand-written patterns stay far below these limits.
 
 | Limit | Value | Error |
 | --- | --- | --- |
@@ -673,6 +673,8 @@ To keep compiling a pattern from an untrusted source cheap, RE2JS rejects patter
 The parser estimates the program size while it reads the pattern and rejects most oversized patterns early; the compiler then counts the instructions it actually emits and stops at the same limit, which also applies to the combined program of an `RE2Set`.
 
 The limit on group nesting is specific to RE2JS: Go and RE2 accept deeper nesting. PCRE2 and the Rust `regex` crate use the same value.
+
+These limits bound the work per character of the pattern, not the length of the pattern. Compiling takes time proportional to its length, and a pattern built for it (hundreds of nested groups around thousands of alternatives) can take several seconds per megabyte. If patterns come from an untrusted source, limit their length as well.
 
 ```js
 import { RE2JS, RE2JSSyntaxException } from 're2js'
@@ -755,7 +757,7 @@ Originally, the C++ implementation of the RE2 engine included both NFA (Nondeter
 - **The Prefilter Engine:** Analyzes the Abstract Syntax Tree (AST) before execution to extract mandatory string literals (e.g., extracting `"error"` and `"critical"` from `/error.*critical/`). It uses blistering-fast native JavaScript `indexOf` to instantly reject mismatches, completely bypassing the regex state-machines.
 - **Aggressive AST Simplification:** Trims impossible match branches and collapses redundant logic prior to compilation, mathematically pruning dead execution paths to dramatically reduce the size of the generated state machine.
 - **Multi-Pattern Sets (`RE2Set`):** Combines hundreds or thousands of regular expressions into a single combined DFA, allowing you to search a string for all patterns simultaneously in strict $O(N)$ linear time.
-- **OnePass DFA:** Provides high-speed capture group extraction for mathematically 1-unambiguous patterns, bypassing thread queues entirely.
+- **OnePass DFA:** Provides high-speed capture group extraction for mathematically 1-unambiguous patterns, bypassing thread queues entirely. It is used for anchored programs of fewer than 1,000 instructions whose transition tables fit in 8 MB; anything larger runs on the other engines.
 - **Lazy Powerset DFA:** Executes high-speed boolean matches (e.g., `.test()`) by fusing active states dynamically on the fly, including patterns with anchors and word boundaries (`^`, `$`, `\b`), which it resolves from the surrounding characters as RE2's DFA does.
 - **BitState Backtracker:** Avoids heavy object array allocations by using bitwise operations to extract captures on short-to-medium length strings.
 - **Pike VM (NFA):** Acts as the robust, bounded-memory fallback engine for complex, ambiguous patterns that exceed fast-path limits.

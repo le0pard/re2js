@@ -86,7 +86,12 @@ class OnePassProg {
       const inst = new Inst(orig.op)
       inst.out = orig.out
       inst.arg = orig.arg
-      inst.runes = orig.runes ? new Int32Array(orig.runes) : new Int32Array(0)
+      // The rune table is shared with the instruction of the original program, as in Go
+      // (onePassCopy copies the Inst structs, not the slices they point to). Nothing writes
+      // into a rune table: makeOnePass replaces the reference when it gives an instruction
+      // another one. A copy per instruction costs (instructions x size of the class) before
+      // anything is known about the program: [class]{n} is n instructions with one table.
+      inst.runes = orig.runes ? orig.runes : new Int32Array(0)
       inst.next = null
       this.inst[i] = inst
     }
@@ -135,12 +140,23 @@ const onePassCopy = (prog) => {
 }
 
 const makeOnePass = (p) => {
-  if (p.inst.length >= 1000) return null
-
   const instQueue = new QueueOnePass(p.inst.length)
   const visitQueue = new QueueOnePass(p.inst.length)
   const onePassRunes = new Array(p.inst.length)
   const m = new Array(p.inst.length).fill(false)
+
+  // Every instruction gets a rune table and a next table with an entry per range, and an
+  // instruction that consumes nothing gets a copy of the table of the one it leads to. That is
+  // (instructions x size of the class) again: [class]{990} is 990 tables, and 900 empty groups
+  // in front of a class are 900 copies of it. The tables are therefore built against a budget
+  // (see OnePass.MAX_TABLE_BYTES); a program that needs more is not run in one pass.
+  let tableBytes = 0
+  // reserve accounts for a rune table of the given length and its next table, before they are
+  // built. It returns false once the budget is spent.
+  const reserve = (runes) => {
+    tableBytes += 4 * (runes + (runes >> 1) + 1)
+    return tableBytes <= OnePass.MAX_TABLE_BYTES
+  }
 
   // checkInst computes the match flag, the rune set and the next table of the instruction pc,
   // once the instructions it leads to without consuming a rune have theirs. It returns false
@@ -169,6 +185,7 @@ const makeOnePass = (p) => {
 
         const leftRunes = onePassRunes[inst.out] || []
         const rightRunes = onePassRunes[inst.arg] || []
+        if (!reserve(leftRunes.length + rightRunes.length)) return false
         const mergeRes = mergeRuneSets(leftRunes, rightRunes, inst.out, inst.arg)
 
         if (!mergeRes) return false
@@ -182,6 +199,7 @@ const makeOnePass = (p) => {
       case Inst.NOP: {
         m[pc] = m[inst.out]
 
+        if (!reserve(onePassRunes[inst.out] ? onePassRunes[inst.out].length : 0)) return false
         onePassRunes[pc] = onePassRunes[inst.out]
           ? new Int32Array(onePassRunes[inst.out])
           : new Int32Array(0)
@@ -199,6 +217,7 @@ const makeOnePass = (p) => {
         if (inst.next && inst.next.length > 0) break
         instQueue.insert(inst.out)
         if (!inst.runes || inst.runes.length === 0) {
+          if (!reserve(0)) return false
           onePassRunes[pc] = new Int32Array(0)
           inst.next = new Uint32Array([inst.out])
           break
@@ -211,7 +230,9 @@ const makeOnePass = (p) => {
             runes.push(r1, r1)
           }
           runes.sort((a, b) => a - b)
+          if (!reserve(runes.length)) return false
         } else {
+          if (!reserve(inst.runes.length)) return false
           for (let j = 0; j < inst.runes.length; j++) {
             runes.push(inst.runes[j])
           }
@@ -236,6 +257,7 @@ const makeOnePass = (p) => {
         } else {
           runes.push(inst.runes[0], inst.runes[0])
         }
+        if (!reserve(runes.length)) return false
         onePassRunes[pc] = new Int32Array(runes)
         inst.next = new Uint32Array(Math.floor(runes.length / 2) + 1).fill(inst.out)
         inst.op = Inst.RUNE
@@ -245,6 +267,7 @@ const makeOnePass = (p) => {
         m[pc] = false
         if (inst.next && inst.next.length > 0) break
         instQueue.insert(inst.out)
+        if (!reserve(2)) return false
         onePassRunes[pc] = new Int32Array([0, Unicode.MAX_RUNE])
         inst.next = new Uint32Array([inst.out])
         break
@@ -253,6 +276,7 @@ const makeOnePass = (p) => {
         m[pc] = false
         if (inst.next && inst.next.length > 0) break
         instQueue.insert(inst.out)
+        if (!reserve(4)) return false
         onePassRunes[pc] = new Int32Array([0, 9, 11, Unicode.MAX_RUNE]) // \n is 10
         inst.next = new Uint32Array(Math.floor(onePassRunes[pc].length / 2) + 1).fill(inst.out)
         break
@@ -343,17 +367,26 @@ const cleanupOnePass = (p, original) => {
       case Inst.RUNE_ANY_NOT_NL:
         p.inst[ix].next = null
         p.inst[ix].op = instOriginal.op
-        p.inst[ix].runes = instOriginal.runes
-          ? new Int32Array(instOriginal.runes)
-          : new Int32Array(0)
+        p.inst[ix].runes = instOriginal.runes ? instOriginal.runes : new Int32Array(0)
         break
     }
   }
 }
 
 export class OnePass {
+  // If the machine is very long, it's not worth the time to check if we can use one pass.
+  // (Go tests this in makeOnePass, after onePassCopy; here it comes before anything is built.)
+  static MAX_INST = 1000
+
+  // The memory, in bytes, that the rune and next tables of a one-pass program may take while
+  // it is built: the same 8 MB that the DFA gets for its cache by default. Go has no such
+  // budget; RE2 gives its one-pass tables a quarter of what its DFA gets and does not run a
+  // program in one pass if they would not fit (Prog::IsOnePass).
+  static MAX_TABLE_BYTES = 8 << 20
+
   static compile(prog) {
     if (prog.start === 0) return null
+    if (prog.inst.length >= OnePass.MAX_INST) return null
     // OnePass cannot evaluate Lookbehinds
     if (prog.numLb > 0) return null
 

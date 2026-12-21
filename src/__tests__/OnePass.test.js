@@ -1,5 +1,7 @@
 import { expect, describe, it } from 'vitest'
 import { RE2 } from '../RE2.js'
+import { OnePass } from '../OnePass.js'
+import { Inst } from '../Inst.js'
 import { Utils } from '../Utils.js'
 
 describe('OnePass Compiler', () => {
@@ -210,5 +212,140 @@ describe('Special cases', () => {
     expect(ambiguous.onepass).toBeNull()
     expect(ambiguous.match('a'.repeat(300))).toBe(true)
     expect(ambiguous.match('a'.repeat(301))).toBe(false)
+  })
+})
+
+// The one-pass program is a second program next to the compiled one. Building it must not cost
+// more than it is worth: a copy of every rune table before anything is known about the program,
+// or a table per instruction for a class of any size, turned a few KB of pattern into gigabytes.
+describe('memory of the one-pass program', () => {
+  // The class [\x{100}\x{102}\x{104}...] with the given number of one-rune ranges
+  const ranges = (count) =>
+    `[${Array.from({ length: count }, (_, i) => `\\x{${(0x100 + 2 * i).toString(16)}}`).join('')}]`
+
+  // Runs fn with the table budget set to bytes
+  const withTableBytes = (bytes, fn) => {
+    const saved = OnePass.MAX_TABLE_BYTES
+    OnePass.MAX_TABLE_BYTES = bytes
+    try {
+      return fn()
+    } finally {
+      OnePass.MAX_TABLE_BYTES = saved
+    }
+  }
+
+  // Compiles pattern, then counts how often OnePass.compile reads a rune table of its program
+  const runeTableReads = (pattern) => {
+    const prog = RE2.compile(pattern).prog
+    let reads = 0
+    for (const inst of prog.inst) {
+      const runes = inst.runes
+      Object.defineProperty(inst, 'runes', {
+        get() {
+          reads++
+          return runes
+        }
+      })
+    }
+    return [OnePass.compile(prog), reads]
+  }
+
+  it('does not check a program of 1000 instructions or more', () => {
+    expect(OnePass.MAX_INST).toBe(1000)
+    // ^a{n}$ is n + 4 instructions
+    expect(RE2.compile(`^a{995}$`).prog.numInst()).toBe(999)
+    expect(RE2.compile(`^a{995}$`).onepass).not.toBeNull()
+    expect(RE2.compile(`^a{996}$`).onepass).toBeNull()
+  })
+
+  it('does not touch the rune tables of a program it will not check', () => {
+    // The copy came before the test of the length, with a private copy of every table
+    const [onepass, reads] = runeTableReads(`^a{996}$`)
+    expect(onepass).toBeNull()
+    expect(reads).toBe(0)
+  })
+
+  it('does not touch them for the reported pattern either', () => {
+    // 2.7 KB, 300,004 instructions of 1368 runes each: 2 GB as private copies
+    const [onepass, reads] = runeTableReads(`^${'\\pL{1000}'.repeat(300)}$`)
+    expect(onepass).toBeNull()
+    expect(reads).toBe(0)
+  })
+
+  it('shares rune tables with the compiled program instead of copying them', () => {
+    const re = RE2.compile('^a.b(?s:.)$')
+    expect(re.onepass).not.toBeNull()
+    let shared = 0
+    re.prog.inst.forEach((inst, pc) => {
+      if ([Inst.RUNE1, Inst.RUNE_ANY, Inst.RUNE_ANY_NOT_NL].includes(inst.op)) {
+        expect(re.onepass.inst[pc].runes, `pc ${pc}`).toBe(inst.runes)
+        shared++
+      }
+    })
+    expect(shared).toBe(4)
+    expect(re.match('axb\n')).toBe(true)
+    expect(re.match('a\nb.')).toBe(false)
+  })
+
+  it('builds its tables against a budget', () => {
+    expect(OnePass.MAX_TABLE_BYTES).toBe(8 << 20)
+
+    // A table of r runes and its next table take 4 * (r + r / 2 + 1) bytes. ^[a-c][d-f][g-i]$:
+    // three classes of one range (16 bytes each), ^ with a copy of the table of the class it
+    // leads to (16), and $, which leads to the match (4): 68 bytes.
+    const onePass = (pattern) => RE2.compile(pattern).onepass !== null
+    expect(withTableBytes(68, () => onePass('^[a-c][d-f][g-i]$'))).toBe(true)
+    expect(withTableBytes(67, () => onePass('^[a-c][d-f][g-i]$'))).toBe(false)
+    // ^a$: a (16), ^ with a copy of its table (16) and $ (4)
+    expect(withTableBytes(36, () => onePass('^a$'))).toBe(true)
+    expect(withTableBytes(35, () => onePass('^a$'))).toBe(false)
+    // every instruction that consumes nothing pays for a copy of the table it leads to: the
+    // two opening captures for that of a (16 each), the two closing ones for that of $ (4 each)
+    expect(withTableBytes(36 + 2 * 16 + 2 * 4, () => onePass('^((a))$'))).toBe(true)
+    expect(withTableBytes(36 + 2 * 16 + 2 * 4 - 1, () => onePass('^((a))$'))).toBe(false)
+  })
+
+  it('still matches a pattern that is over the budget, with the other engines', () => {
+    const pattern = '^([a-c])([d-f]+)(?:[g-i]|x)$'
+    const expected = RE2.compile(pattern).findSubmatch('beefx')
+    expect(expected).toEqual(['beefx', 'b', 'eef'])
+    withTableBytes(10, () => {
+      const re = RE2.compile(pattern)
+      expect(re.onepass).toBeNull()
+      expect(re.findSubmatch('beefx')).toEqual(expected)
+      expect(re.findSubmatch('beefz')).toBeNull()
+    })
+  })
+
+  it('does not run a class repeated 990 times in one pass when the tables exceed 8 MB', () => {
+    // 800 ranges are 1600 runes: 9604 bytes of tables per instruction
+    const cls = ranges(800)
+    const fits = RE2.compile(`^${cls}{800}$`) // 7.7 MB
+    expect(fits.onepass).not.toBeNull()
+    const tooLarge = RE2.compile(`^${cls}{990}$`) // 9.5 MB
+    expect(tooLarge.prog.numInst()).toBeLessThan(OnePass.MAX_INST)
+    expect(tooLarge.onepass).toBeNull()
+
+    const text = String.fromCodePoint(0x100 + 2 * 799).repeat(990)
+    expect(tooLarge.match(text)).toBe(true)
+    expect(tooLarge.match(`${text}x`)).toBe(false)
+    expect(fits.match(text.slice(0, 800))).toBe(true)
+    expect(fits.match(text)).toBe(false)
+  })
+
+  it('does not copy a class to hundreds of empty instructions in front of it', () => {
+    // 300 empty groups are 900 instructions that consume nothing; each would get a copy of
+    // the table of the class behind them: 8.6 MB
+    const cls = ranges(800)
+    const re = RE2.compile(`^${'()'.repeat(300)}${cls}$`)
+    expect(re.prog.numInst()).toBeLessThan(OnePass.MAX_INST)
+    expect(re.onepass).toBeNull()
+    const match = re.findSubmatch(String.fromCodePoint(0x100))
+    expect(match).toHaveLength(301)
+    expect(match[0]).toBe(String.fromCodePoint(0x100))
+    expect(re.findSubmatch('a')).toBeNull()
+
+    // with a small class the same shape is one-pass, as before
+    expect(RE2.compile(`^${'()'.repeat(300)}[a-c]$`).onepass).not.toBeNull()
   })
 })
