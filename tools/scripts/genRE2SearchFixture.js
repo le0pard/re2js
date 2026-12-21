@@ -4,7 +4,7 @@
 // C++ RE2 without needing the native binding at test time.
 //
 // Usage (the binding is installed temporarily, as in the scheduled CI job):
-//   YARN_ENABLE_SCRIPTS=true YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn add -D re2@1.27.0
+//   YARN_ENABLE_SCRIPTS=true YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn add -D re2@1.27.2
 //   yarn node tools/scripts/genRE2SearchFixture.js path/to/search_test.cc > src/__fixtures__/re2-search-golden.json
 //   git checkout package.json yarn.lock && yarn install
 import fs from 'node:fs'

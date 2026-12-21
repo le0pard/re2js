@@ -1,0 +1,174 @@
+# Differences from Go and RE2
+
+RE2JS is a port, and most of it can still be read side by side with its sources. This document lists the places where it deliberately does something else, why, and which tests hold each difference in place.
+
+Read it before you port an upstream change, before you change the parser, and when a result differs from Go or RE2 and you need to know whether that is a bug.
+
+It covers the parser, the compiler and the one-pass engine in detail, because that is where the differences matter for safety. The last section lists the other differences that the source comments record; that list may not be complete.
+
+## Where each part comes from
+
+| Part | Files | Ported from |
+| --- | --- | --- |
+| Parser, syntax tree, simplifier | `Parser.js`, `Regexp.js`, `Simplify.js`, `CharClass.js` | Go `regexp/syntax`, through re2j |
+| Compiler and program | `Compiler.js`, `Prog.js`, `Inst.js` | Go `regexp/syntax`, through re2j |
+| Pike VM | `Machine.js` | Go `regexp`, through re2j |
+| Backtracker, one-pass engine | `Backtracker.js`, `OnePass.js` | Go `regexp` (`backtrack.go`, `onepass.go`) |
+| Lazy DFA | `DFA.js` | RE2 `dfa.cc` (Go has no DFA) |
+| Tree walker | `RegexpWalker.js` | RE2 `walker-inl.h` |
+| Sets | `Set.js` | Modelled on RE2's `RE2::Set` (Go has no equivalent) |
+| Lookbehinds | parts of the parser, compiler and Pike VM | Neither. See the [README](README.md#lookbehinds-linear-time-execution) |
+| `translateRegExp`, the public API, the prefilter's Aho-Corasick matcher | `TranslateRegExpString.js`, `index.js`, `Matcher.js`, `Prefilter.js` | RE2JS's own |
+
+## Patterns that behave differently
+
+These are the differences a user can observe. Everything else in this document changes how a result is computed, not what it is.
+
+| Pattern | Go 1.27 | RE2JS | Why |
+| --- | --- | --- | --- |
+| More than 250 nested groups, for example 251 `(` | accepted up to a tree height of 1000 | `expression nests too deeply` | [Group nesting limit](#group-nesting-limit) |
+| The same group name twice, `(?P<n>a)(?P<n>b)` | accepted | `duplicate capture group name` | Kept from re2j and RE2 |
+| A lookbehind, `(?<=a)b` | rejected | accepted with the `LOOKBEHINDS` flag | RE2JS extension |
+| `y{1000}y{1000}(?:aaa…a.){1000}` with a long literal | accepted, far over its size limit | `expression too large` | [Records of size and height](#records-of-size-and-height) |
+| Alternatives that share a prefix and together exceed the size limit, `ax{1000}…\|ay{1000}…` | accepted, far over its size limit | `expression too large` | [Records of size and height](#records-of-size-and-height) |
+| Many groups around a long literal, such as 250 `(?:` around 50,000 runes | `expression too large` | accepted | [Rune count](#rune-count) |
+| A program that the parser did not measure and that exceeds the size limit | accepted | `RE2JSCompileException`: expression too large | [Compiler instruction budget](#compiler-instruction-budget) |
+
+The size limit itself is also lower than Go's: 1,398,101 instructions instead of 3,355,443. Both come from the same 128 MB budget; an instruction object costs about 96 bytes in JavaScript and 40 in Go.
+
+## Limits
+
+### Group nesting limit
+
+- **Go and RE2:** no limit on how deep groups nest. Go limits the height of the tree to 1000, and a non-capturing group adds no height. RE2 has no parse-time limit.
+- **RE2JS:** `Parser.MAX_GROUP_DEPTH = 250`. Every group counts: capturing, named, non-capturing, flag groups such as `(?i:…)` and lookbehinds. All of them are opened through `Parser.leftParen()`, and `parseRightParen` closes them.
+- **Why:** every level of grouping makes the parser go over what the levels inside it built. It hoists their concatenations and alternations into the enclosing one, which copies them, and it factors an alternation again from the start, because factoring a list twice does not give the same result as factoring it once. That work is levels × contents and cannot be removed without building other trees than Go does, so the levels are bounded. PCRE2 and the Rust `regex` crate use the same value.
+- **Guarded by:** `group nesting limit` in `Parser.test.js`; the rows at 250 and 251 in `RE2Compile.test.js`.
+
+A new kind of group must be opened with `leftParen()`. A `LEFT_PAREN` node created any other way is not counted.
+
+### Records of size and height
+
+Go records the size and the height of each node in two maps and sums the recorded values of a node's children. It measures the node it is checking again on every check (`calcSize(re, true)`) and trusts the records of the children.
+
+- **Go:** a record is never dropped when its node changes, except the height when a node is recycled. Two cases let a pattern past the size limit: a literal is measured at its first rune and then grows (`maybeConcat`), and a recycled node keeps the size of its previous use (`reuse`).
+- **RE2JS:** a record is valid only while its node is unchanged. `Parser.forget(re)` drops both records, and it is called wherever a node that may have been measured changes size or height: in `reuse`, in `maybeConcat`, in `removeLeadingString`, in `parseRightParen` when the opening parenthesis becomes a capture or a lookbehind, and by `forgetLimits`. Because a record that exists is right, `checkSize` and `checkHeight` do not measure a recorded node again, and `calcSize` and `calcHeight` have no `force` parameter.
+- **Why:** it makes the size limit exact, and it removes work that grew with the depth of the pattern. Measuring the same node on each of the three pushes of every enclosing group was quadratic in the nesting depth.
+- **Guarded by:** `recorded sizes and heights` (every record of the result must equal a fresh measurement, on a list of patterns and on seeded random ones), `size limit and literals that grow`, `size limit and recycled nodes`, `groups around a regexp that is already measured`, all in `Parser.test.js`.
+
+Three further differences follow from the same rule:
+
+- **In `factor`, `forgetLimits` replaces Go's `checkLimits`.** After a prefix is removed from an alternative, Go measures the alternative again. RE2JS drops its records and lets the check of the enclosing node measure it once. Guarded by `cost of factoring`.
+- **`hoist` records a new concatenation from its parts.** The size is the sum of the parts; the height is one more than the highest part, where a hoisted concatenation counts one level less. Go measures the new node from all of its subexpressions. Guarded by `concatenations that grow through nested groups`.
+- **A lookbehind counts as 4 instructions plus its subexpression,** which is what `Compiler.lookBehind` emits. Guarded by `compiler instruction budget`.
+
+**If you add code that changes a node in place, call `forget` on it.** A changed node that keeps its record is a way past the size or height limit. The class rewrites in `mergeCharClass`, `cleanAlt` and `push` do not need it: a class is one instruction and one level whatever it matches.
+
+### Rune count
+
+- **Go:** `push` adds the runes of the node to `numRunes` on every push. A group pushes its content again, up to three times, when it closes, so the runes of a literal inside nested groups are counted many times.
+- **RE2JS:** `push` counts; `repush`, used by `concat`, `alternate` and `parseRightParen`, does not. A node is counted when it first reaches the stack.
+- **Why:** a small literal inside many groups was rejected as too large. Counted on each of the three pushes of 250 groups, 50,000 runes come to 37.5 million, more than `MAX_RUNES`.
+- **Not counted:** a class that `swapVerticalBar` or `factor` merges out of literals holds a few runes per literal beyond the one that was counted. That stays within a small factor of the pattern length.
+- **Guarded by:** `rune count` in `Parser.test.js`.
+
+### Compiler instruction budget
+
+- **Go:** no check in the compiler. **RE2:** the compiler counts instructions against a budget derived from `max_mem` (`Compiler::max_ninst_`).
+- **RE2JS:** `Compiler.newInst` throws `RE2JSCompileException` once the program has `Parser.MAX_SIZE` instructions plus the two every program has (`Compiler.FIXED_INSTS`). The budget also applies to the combined program of an `RE2Set`.
+- **Why:** the parser's limit is an estimate, and the parser does not measure at all while the number of nodes times the product of the repeat counts is small. The compiler's count is exact.
+- **Invariant:** the compiler never emits more than the parser's estimate plus two. If you change what the compiler emits for an operator, change `Parser.sizeOf` with it.
+- **Guarded by:** `compiler instruction budget` in `RE2Compile.test.js`; `RE2Set program size budget` in `Set.test.js`.
+
+### One-pass engine
+
+- **Go:** copies the program, then gives up if it has 1000 instructions or more. The copy shares the rune tables. There is no bound on the tables the check builds.
+- **RE2:** does not run a program in one pass if its tables would not fit in a quarter of the DFA's memory budget.
+- **RE2JS:** `OnePass.compile` tests `OnePass.MAX_INST` before it builds anything. The copy shares the rune tables with the compiled program. The tables are built against `OnePass.MAX_TABLE_BYTES` (8 MB, the default budget of the DFA cache); a program that needs more is not one-pass and runs on the other engines.
+- **Why:** a private copy of every rune table, made before the length test, turned a 2.7 KB pattern into 2 GB. The check itself gives every instruction a table as large as its class.
+- **Guarded by:** `memory of the one-pass program` in `OnePass.test.js`.
+
+Nothing may write into an instruction's rune table: the one-pass program and the compiled program share them, and so do the instructions of a repeated class.
+
+## No recursion over the pattern
+
+The JavaScript call stack is small, fixed, and different in every engine and caller. Go can grow its stack, so its code recurses freely. In RE2JS nothing recurses to a depth that the pattern chooses.
+
+| Function | Go | RE2JS |
+| --- | --- | --- |
+| `Parser.factor` | calls itself through `collapse` | a stack of frames, as in RE2's `FactorAlternation`; the rounds and the order of allocations are Go's |
+| `Parser.calcSize`, `calcHeight`, `repeatIsValid`, `hasCapture` | recursive | loops with an explicit stack |
+| `Regexp.equals`, `Regexp.maxCap` | recursive | loops; `equals` keeps Go's order and stops at the first difference |
+| The `check` function of `OnePass.makeOnePass` | recursive | a loop; `checkInst` does the work for one instruction |
+| `Simplify`, `Compiler`, `PrefilterTree.build` | recursive | `RegexpWalker`, as in RE2 |
+| `Machine.add` | recursive | an explicit stack, as in RE2's `AddToThreadq` |
+
+`factor` also stops with `expression nests too deeply` when its frame stack reaches `MAX_HEIGHT`. Every frame adds a level to the result, so such a result could only be rejected by the height check anyway.
+
+`collapse` is split into `hoist` and `alternation`, and the four rounds of `factor` are separate methods (`factorRound1` to `factorRound4`). The statements and comments inside the rounds are Go's.
+
+- **Guarded by:** `nesting chosen by the pattern` in `Parser.test.js`, which wraps these functions and fails if one is ever nested inside itself; `Compile-time walks are not limited by the JS stack` in `stability.test.js`; `Machine.add() uses an explicit stack` in `Machine.test.js`.
+
+Still recursive, on purpose: `Regexp.appendTo` (nothing in `src/` calls it) and `Parser.removeLeadingString` (it follows a chain of leading concatenations, which the parser keeps flat).
+
+## Cost of parsing
+
+These change how much work the parser does, not its result.
+
+| Place | Go | RE2JS |
+| --- | --- | --- |
+| `removeLeadingString` | copies the runes that are left | keeps them as an `Int32Array` view of the same storage |
+| `popToPseudo` | re-slices the stack | truncates it in place; a copy per `\|` or `)` was quadratic |
+| `maybeConcat` | `append` | the literal on the stack keeps a growable array |
+| Checks after a prefix is removed, checks on a re-push, measuring a hoisted concatenation | measured again each time | see [Records of size and height](#records-of-size-and-height) |
+
+- **Guarded by:** `cost of factoring`, `groups around a regexp that is already measured` and `concatenations that grow through nested groups` in `Parser.test.js`. They count operations instead of timing them, so they do not depend on the machine. `Parsing large patterns stays linear` in `stability.test.js` measures scaling.
+
+What remains: at the maximum nesting depth an alternation that gains many alternatives per level costs about 12 seconds per megabyte of pattern. Go and RE2 do the same work per level, without the bound on depth. The limits bound the work per character, not the length of the pattern.
+
+## Other differences recorded in the source
+
+| Place | Difference |
+| --- | --- |
+| `Parser` | A group name may be used once. Go 1.27 accepts duplicates; re2j and RE2 do not. |
+| `Compiler.quest` | `a?` over a subexpression that cannot match compiles to the empty string, as in RE2's `Compiler::Quest`, so that no `FAIL` instruction becomes reachable. |
+| `Backtracker` | A reachable `FAIL` instruction is a dead end, as in RE2's `BitState`. Go panics. |
+| `Compiler` | One shared rune array per literal rune (RE2 keeps a similar cache; Go slices the literal's array). |
+| `Prog.prefix` | The literal prefix stops at U+FFFD, as in Go, and also at a surrogate code point. |
+| `Matcher` | Replacement strings follow `String.prototype.replace` by default and re2j / `java.util.regex` in Java mode. |
+| `DFA`, `RE2.dfa` | A lazy DFA answers yes/no questions (`test`, `RE2Set`), with memory bounded as in RE2. Go has none. |
+
+## Rules to keep
+
+1. **A node that changes forgets its records.** Call `Parser.forget` wherever a node gains or loses runes or subexpressions, gets another operator, or is recycled.
+2. **Nothing recurses over the tree or the program.** Use an explicit stack or `RegexpWalker`.
+3. **A regexp is pushed with `push` once and with `repush` afterwards.**
+4. **Groups are opened with `leftParen`.**
+5. **`Parser.sizeOf` is never below what the compiler emits,** apart from the two fixed instructions.
+6. **Rune tables of instructions are never written to.**
+
+## Porting an upstream change
+
+- **Lexing, escapes, classes, flags, repetition syntax, `Simplify`, the compiler's fragments:** still close to Go. A Go diff maps over almost line for line.
+- **Inside a round of `factor`:** the statements are Go's. Apply the change in the matching `factorRound` method; where Go recurses, the method returns the suffixes to the loop in `factor`, and where Go calls `checkLimits` after removing a prefix, RE2JS calls `forgetLimits`.
+- **`checkLimits`, `calcSize`, `calcHeight`, `collapse`, `push`, `reuse`, `maybeConcat`:** these differ in design. Read [Records of size and height](#records-of-size-and-height) first, and decide what the change means under the rule that a record is valid while its node is unchanged.
+- **`onepass.go`:** the check is split into `check` and `checkInst`, and every table it builds is preceded by `reserve`.
+- **A new operator or node kind:** add it to `Parser.sizeOf`, `Regexp.equals` (`sameNode`, `comparedSubs`), the compiler and the walkers together.
+
+## How to check a change
+
+```bash
+yarn lint
+yarn test                 # includes the invariant tests named above
+bun test
+yarn fuzz                 # engines against each other, sets, native RegExp, and Go
+```
+
+The Go fuzzer compares compile acceptance and match results with Go on random patterns, so an unintended difference on ordinary patterns shows up there. It does not produce patterns near the limits; the tests named in this document cover those.
+
+## Upstream fixes that were checked
+
+RE2 fixed two bugs in prefix factoring that do not apply here:
+
+- **December 2023, RE2 issue 467.** RE2's `AddFoldedRange` stopped early when the class already held the rune, so `0A|0[aA]` and its three variants factored differently. The Go-derived code adds every rune of the fold orbit without that shortcut. The four patterns are in the `.parse` table of `Parser.test.js` with RE2's expected tree.
+- **February 2024, RE2 issue 477.** RE2's `LeadingString` dropped the Latin-1 flag of a factored prefix. RE2JS, like Go, has no Latin-1 parse mode; the only flag of a literal that later stages read is `FOLD_CASE`, which factoring keeps.

@@ -6,6 +6,7 @@ import { Regexp } from './Regexp.js'
 import { Inst } from './Inst.js'
 import { Prog, PatchList } from './Prog.js'
 import { RE2JSCompileException } from './exceptions.js'
+import { Parser } from './Parser.js'
 import { RegexpWalker } from './RegexpWalker.js'
 
 const ANY_RUNE_NOT_NL = new Int32Array([
@@ -35,6 +36,10 @@ class Frag {
  * The only entry point is {@link #compileRegexp}.
  */
 class Compiler {
+  // The instructions of a program that do not come from the regexp: the FAIL instruction at
+  // pc 0 and the final MATCH.
+  static FIXED_INSTS = 2
+
   static compileRegexp(re) {
     const c = new Compiler()
     const f = c.compile(re)
@@ -81,6 +86,16 @@ class Compiler {
 
   constructor() {
     this.prog = new Prog()
+    // The instruction budget of the program (RE2: Compiler::max_ninst_, checked in AllocInst).
+    // The parser already rejects a regexp that it estimates above MAX_SIZE, but that is an
+    // estimate made on the way, and it does not measure at all while it judges the regexp small.
+    // Here the instructions are counted as they are emitted, so the limit holds whatever the
+    // parser concluded, and for the combined program of a set.
+    //
+    // MAX_SIZE is for the instructions of the regexp, which is what the parser estimates (and
+    // never by less than the compiler emits). The two instructions that every program has
+    // besides come on top, so that a regexp at the parser's limit still compiles.
+    this.maxInst = Parser.MAX_SIZE + Compiler.FIXED_INSTS
     this.newInst(Inst.FAIL)
     // Added to the lookbehind numbers of the regexp being compiled (see compileSet)
     this.lbOffset = 0
@@ -96,6 +111,11 @@ class Compiler {
   }
 
   newInst(op) {
+    if (this.prog.numInst() >= this.maxInst) {
+      throw new RE2JSCompileException(
+        `${Parser.ERR_LARGE}: the program needs more than ${this.maxInst - Compiler.FIXED_INSTS} instructions`
+      )
+    }
     this.prog.addInst(op)
     return new Frag(this.prog.numInst() - 1, new PatchList(), true)
   }

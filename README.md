@@ -659,6 +659,34 @@ console.log(RE2JS.compile('a+b').programSize()) // Outputs: 5
 console.log(RE2JS.compile('(a+b?)').programSize()) // Outputs: 8
 ```
 
+### Limits on patterns
+
+To bound the cost of compiling a pattern from an untrusted source, RE2JS rejects patterns that are too deep or too large. Hand-written patterns stay far below these limits.
+
+| Limit | Value | Error |
+| --- | --- | --- |
+| Nesting of groups (capturing, non-capturing, flag groups and lookbehinds alike) | 250 levels | `RE2JSSyntaxException`: expression nests too deeply |
+| Height of the parsed expression tree | 1000 levels | `RE2JSSyntaxException`: expression nests too deeply |
+| Size of the compiled program | 1,398,101 instructions (about 128 MB) | `RE2JSSyntaxException` or `RE2JSCompileException`: expression too large |
+| Counted repetition, including nested ones such as `(a{10}){100}` | 1000 copies | `RE2JSSyntaxException`: invalid repeat count |
+
+The parser estimates the program size while it reads the pattern and rejects most oversized patterns early; the compiler then counts the instructions it actually emits and stops at the same limit, which also applies to the combined program of an `RE2Set`.
+
+The limit on group nesting is specific to RE2JS: Go and RE2 accept deeper nesting. PCRE2 and the Rust `regex` crate use the same value.
+
+These limits bound the work per character of the pattern, not the length of the pattern. Compiling takes time proportional to its length, and a pattern built for it (hundreds of nested groups around thousands of alternatives) can take several seconds per megabyte. If patterns come from an untrusted source, limit their length as well.
+
+```js
+import { RE2JS, RE2JSSyntaxException } from 're2js'
+
+try {
+  RE2JS.compile('('.repeat(251) + 'a' + ')'.repeat(251))
+} catch (e) {
+  console.log(e instanceof RE2JSSyntaxException) // true
+  console.log(e.message) // error parsing regexp: expression nests too deeply
+}
+```
+
 ### Translating Regular Expressions
 
 RE2 and JavaScript write some things differently, and each has features the other lacks. The `translateRegExp()` method rewrites the parts of a JavaScript regular expression (a source string or a native `RegExp` object) that RE2 writes in another way. It does not turn any JavaScript regular expression into an RE2 one: what RE2 cannot do is still rejected, and a few constructs still behave as they do in RE2 (both are listed below).
@@ -729,7 +757,7 @@ Originally, the C++ implementation of the RE2 engine included both NFA (Nondeter
 - **The Prefilter Engine:** Analyzes the Abstract Syntax Tree (AST) before execution to extract mandatory string literals (e.g., extracting `"error"` and `"critical"` from `/error.*critical/`). It uses blistering-fast native JavaScript `indexOf` to instantly reject mismatches, completely bypassing the regex state-machines.
 - **Aggressive AST Simplification:** Trims impossible match branches and collapses redundant logic prior to compilation, mathematically pruning dead execution paths to dramatically reduce the size of the generated state machine.
 - **Multi-Pattern Sets (`RE2Set`):** Combines hundreds or thousands of regular expressions into a single combined DFA, allowing you to search a string for all patterns simultaneously in strict $O(N)$ linear time.
-- **OnePass DFA:** Provides high-speed capture group extraction for mathematically 1-unambiguous patterns, bypassing thread queues entirely.
+- **OnePass DFA:** Provides high-speed capture group extraction for mathematically 1-unambiguous patterns, bypassing thread queues entirely. It is used for anchored programs of fewer than 1,000 instructions whose transition tables fit in 8 MB; anything larger runs on the other engines.
 - **Lazy Powerset DFA:** Executes high-speed boolean matches (e.g., `.test()`) by fusing active states dynamically on the fly, including patterns with anchors and word boundaries (`^`, `$`, `\b`), which it resolves from the surrounding characters as RE2's DFA does.
 - **BitState Backtracker:** Avoids heavy object array allocations by using bitwise operations to extract captures on short-to-medium length strings.
 - **Pike VM (NFA):** Acts as the robust, bounded-memory fallback engine for complex, ambiguous patterns that exceed fast-path limits.
@@ -746,28 +774,28 @@ Here is a [benchmark running 30,000 short strings](src/__tests__/re2.bench.js) t
 
 | Benchmark Scenario      | Pattern Example            | Result                      | RE2JS (Pure JS) | RE2-Node (C++) |
 | :---------------------- | :------------------------- | :-------------------------- | --------------: | -------------: |
-| **Simple Literal**      | `/damage/`                 | `re2js` is **14.9x** faster |         0.88 ms |       13.12 ms |
-| **ReDoS Attempt**       | `/(a+)+!/`                 | `re2js` is **12.8x** faster |         1.31 ms |       16.74 ms |
-| **Deep State Machine**  | `/([0-9]+(/[0-9]+)+)/`     | `re2js` is **6.0x** faster  |         2.73 ms |       16.45 ms |
-| **Greedy Wildcard**     | `/enters.*battlefield/`    | `re2js` is **4.2x** faster  |         3.35 ms |       13.93 ms |
-| **Lazy Wildcard**       | `/enters.*?battlefield/`   | `re2js` is **4.1x** faster  |         3.40 ms |       13.95 ms |
-| **Word Boundaries**     | `/\b(Flying\|First...)\b/` | `re2js` is **2.6x** faster  |         6.35 ms |       16.37 ms |
-| **Bounded Repetition**  | `/[A-Z][a-z]{5,15}/`       | `re2js` is **2.3x** faster  |         6.08 ms |       14.23 ms |
-| **Massive Alternation** | `/White\|Blue\|Black.../`  | `re2js` is **2.2x** faster  |         6.86 ms |       15.24 ms |
-| **Case Insensitive**    | `/(?i)swamp/`              | `re2js` is **1.5x** faster  |        11.03 ms |       16.53 ms |
+| **Simple Literal**      | `/damage/`                 | `re2js` is **14.4x** faster |         0.77 ms |       11.07 ms |
+| **ReDoS Attempt**       | `/(a+)+!/`                 | `re2js` is **12.6x** faster |         1.13 ms |       14.23 ms |
+| **Deep State Machine**  | `/([0-9]+(/[0-9]+)+)/`     | `re2js` is **5.9x** faster  |         2.39 ms |       14.06 ms |
+| **Greedy Wildcard**     | `/enters.*battlefield/`    | `re2js` is **4.1x** faster  |         2.91 ms |       11.83 ms |
+| **Lazy Wildcard**       | `/enters.*?battlefield/`   | `re2js` is **4.1x** faster  |         2.91 ms |       11.82 ms |
+| **Word Boundaries**     | `/\b(Flying\|First...)\b/` | `re2js` is **2.5x** faster  |         5.59 ms |       13.81 ms |
+| **Massive Alternation** | `/White\|Blue\|Black.../`  | `re2js` is **2.4x** faster  |         5.57 ms |       13.18 ms |
+| **Bounded Repetition**  | `/[A-Z][a-z]{5,15}/`       | `re2js` is **2.2x** faster  |         5.61 ms |       12.17 ms |
+| **Case Insensitive**    | `/(?i)swamp/`              | `re2js` is **1.4x** faster  |        10.36 ms |       14.21 ms |
 
-Measured on an Apple M1 Pro with macOS 27.0.1, Node.js 24.14.0, `re2js` 2.9.0 and `re2` 1.27.0 (October 2026). Times are the mean of one pass over the 30,000 strings, from one run (each benchmark measures for 2 seconds after a 1 second warm-up); ratios vary by a few tenths between runs. The benchmark also checks that both libraries find the same matches.
+Measured on an Apple M3 Max with macOS 27.3, Node.js 24.14.0, `re2js` 2.12.0 and `re2` 1.27.2 (December 2026). Times are the mean of one pass over the 30,000 strings (each benchmark measures for 2 seconds after a 1 second warm-up); each figure is the median of four runs, which agreed within about 2%. The benchmark also checks that both libraries find the same matches.
 
 **Takeaways:**
 
-- **Many short calls favour RE2JS.** Every `re2-node` call crosses from JavaScript into C++, and that fixed cost dominates here: `re2-node` takes roughly the same 13-17 ms for every pattern, while RE2JS's time follows the work each pattern needs. With few calls on very large inputs, that per-call cost is amortized and the C++ engine is the better fit; this benchmark does not measure that case.
+- **Many short calls favour RE2JS.** Every `re2-node` call crosses from JavaScript into C++, and that fixed cost dominates here: `re2-node` takes roughly the same 11-14 ms for every pattern, while RE2JS's time follows the work each pattern needs. With few calls on very large inputs, that per-call cost is amortized and the C++ engine is the better fit; this benchmark does not measure that case.
 - **Boolean matching runs on the lazy DFA.** Literals, wildcards, nested groups, alternations, character classes, case-insensitive matching and assertions such as `^`, `$` and `\b` all run on RE2JS's lazy DFA, often after the prefilter has already ruled out most strings. Lookbehinds are the exception: they run on the NFA (see [Lookbehinds](#lookbehinds-linear-time-execution)).
 - **Ratios vary by hardware.** On a GitHub Actions `ubuntu-24.04` (x86-64) runner, the same benchmark shows larger gaps in favour of RE2JS, because the per-call cost of the native binding is higher there.
 
 To reproduce, install the binding temporarily and run the benchmarks (each result is also written as JSON to `bench-results/`):
 
 ```bash
-YARN_ENABLE_SCRIPTS=true YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn add -D re2@1.27.0
+YARN_ENABLE_SCRIPTS=true YARN_ENABLE_IMMUTABLE_INSTALLS=false yarn add -D re2@1.27.2
 RE2JS_BENCH_OUTPUT=bench-results yarn bench
 git checkout package.json yarn.lock && yarn install
 ```
@@ -831,6 +859,8 @@ negative.test('foobar') // false
 4. **Repeated Matching:** The lookbehind automata run from the beginning of the input, because a lookbehind may depend on text arbitrarily far behind the match (e.g. `(?<=x.*)b`). A `Matcher` therefore carries their state from one match to the next: `find()` loops, `matchAll()`, `split()` and `replaceAll()` scan the input once and stay linear in its length. Only a `find(start)` that jumps _backwards_ (to a position before the previous search started) re-evaluates the lookbehinds from the beginning of the input.
 
 ## Development
+
+RE2JS is a port of Go's `regexp` and of parts of RE2. [DIVERGENCES.md](DIVERGENCES.md) lists where it deliberately differs from them, why, and which tests hold each difference in place. Read it before porting an upstream change or changing the parser.
 
 Some files are generated and should be edited in their generator files:
 

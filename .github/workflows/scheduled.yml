@@ -64,7 +64,7 @@ jobs:
         env:
           YARN_ENABLE_SCRIPTS: 'true'
           YARN_ENABLE_IMMUTABLE_INSTALLS: 'false'
-        run: yarn add -D re2@1.27.0
+        run: yarn add -D re2@1.27.2
 
       # Kept as artifacts to compare runs over time; shared runners are too noisy to gate on.
       # yarn bench builds the bundle first and benchmarks it; RE2JS_BENCH_OUTPUT makes each

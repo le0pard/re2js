@@ -268,16 +268,19 @@ export class Regexp {
   }
 
   // maxCap() walks the regexp to find the maximum capture index.
+  // The walk keeps the pending subexpressions on an explicit stack rather than
+  // recursing, so it does not depend on the size of the JS call stack.
   maxCap() {
     let m = 0
-    if (this.op === Regexp.Op.CAPTURE) {
-      m = this.cap
-    }
-    if (this.subs !== null) {
-      for (let sub of this.subs) {
-        const n = sub.maxCap()
-        if (m < n) {
-          m = n
+    const stack = [this]
+    while (stack.length > 0) {
+      const re = stack.pop()
+      if (re.op === Regexp.Op.CAPTURE && m < re.cap) {
+        m = re.cap
+      }
+      if (re.subs !== null) {
+        for (let i = 0; i < re.subs.length; i++) {
+          stack.push(re.subs[i])
         }
       }
     }
@@ -285,36 +288,89 @@ export class Regexp {
   }
 
   // equals() returns true if this and that have identical structure.
+  // Like Go's Equal it compares a regexp before its subexpressions and those from left to
+  // right, and stops at the first difference; factoring relies on that to tell alternatives
+  // apart by how they begin. The regexps whose subexpressions are being compared wait on an
+  // explicit stack rather than in recursive calls, for the same reason as in maxCap().
   equals(that) {
-    if (!(that !== null && that instanceof Regexp)) {
+    const xs = [this]
+    const ys = [that]
+    const next = [-1] // index of the next pair of subexpressions; -1 before the regexps themselves
+    while (xs.length > 0) {
+      const top = xs.length - 1
+      const x = xs[top]
+      const y = ys[top]
+      if (next[top] < 0) {
+        if (!Regexp.sameNode(x, y)) {
+          return false
+        }
+        next[top] = 0
+      }
+      const i = next[top]
+      if (i < Regexp.comparedSubs(x)) {
+        next[top] = i + 1
+        xs.push(x.subs[i])
+        ys.push(y.subs[i])
+        next.push(-1)
+        continue
+      }
+      xs.pop()
+      ys.pop()
+      next.pop()
+    }
+    return true
+  }
+
+  // comparedSubs returns how many subexpressions of re equals() compares.
+  static comparedSubs(re) {
+    switch (re.op) {
+      case Regexp.Op.ALTERNATE:
+      case Regexp.Op.CONCAT:
+        return re.subs.length
+      case Regexp.Op.STAR:
+      case Regexp.Op.PLUS:
+      case Regexp.Op.QUEST:
+      case Regexp.Op.REPEAT:
+      case Regexp.Op.CAPTURE:
+      case Regexp.Op.PLB:
+      case Regexp.Op.NLB:
+        return 1
+    }
+    return 0
+  }
+
+  // sameNode reports whether x and y are the same kind of regexp with the same attributes
+  // and the same number of subexpressions. It does not look into the subexpressions.
+  static sameNode(x, y) {
+    if (!(y !== null && y instanceof Regexp)) {
       return false
     }
-    if (this.op !== that.op) {
+    if (x.op !== y.op) {
       return false
     }
-    switch (this.op) {
+    switch (x.op) {
       case Regexp.Op.END_TEXT: {
-        if ((this.flags & RE2Flags.WAS_DOLLAR) !== (that.flags & RE2Flags.WAS_DOLLAR)) {
+        if ((x.flags & RE2Flags.WAS_DOLLAR) !== (y.flags & RE2Flags.WAS_DOLLAR)) {
           return false
         }
         break
       }
       case Regexp.Op.LITERAL:
       case Regexp.Op.CHAR_CLASS: {
-        if ((this.flags & RE2Flags.FOLD_CASE) !== (that.flags & RE2Flags.FOLD_CASE)) {
+        if ((x.flags & RE2Flags.FOLD_CASE) !== (y.flags & RE2Flags.FOLD_CASE)) {
           return false
         }
-        if (this.runes === null && that.runes === null) {
+        if (x.runes === null && y.runes === null) {
           break
         }
-        if (this.runes === null || that.runes === null) {
+        if (x.runes === null || y.runes === null) {
           return false
         }
-        if (this.runes.length !== that.runes.length) {
+        if (x.runes.length !== y.runes.length) {
           return false
         }
-        for (let i = 0; i < this.runes.length; i++) {
-          if (this.runes[i] !== that.runes[i]) {
+        for (let i = 0; i < x.runes.length; i++) {
+          if (x.runes[i] !== y.runes[i]) {
             return false
           }
         }
@@ -322,51 +378,38 @@ export class Regexp {
       }
       case Regexp.Op.ALTERNATE:
       case Regexp.Op.CONCAT: {
-        if (this.subs.length !== that.subs.length) {
+        if (x.subs.length !== y.subs.length) {
           return false
-        }
-        for (let i = 0; i < this.subs.length; ++i) {
-          if (!this.subs[i].equals(that.subs[i])) {
-            return false
-          }
         }
         break
       }
       case Regexp.Op.STAR:
       case Regexp.Op.PLUS:
       case Regexp.Op.QUEST: {
-        if (
-          (this.flags & RE2Flags.NON_GREEDY) !== (that.flags & RE2Flags.NON_GREEDY) ||
-          !this.subs[0].equals(that.subs[0])
-        ) {
+        if ((x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY)) {
           return false
         }
         break
       }
       case Regexp.Op.REPEAT: {
         if (
-          (this.flags & RE2Flags.NON_GREEDY) !== (that.flags & RE2Flags.NON_GREEDY) ||
-          this.min !== that.min ||
-          this.max !== that.max ||
-          !this.subs[0].equals(that.subs[0])
+          (x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY) ||
+          x.min !== y.min ||
+          x.max !== y.max
         ) {
           return false
         }
         break
       }
       case Regexp.Op.CAPTURE: {
-        if (
-          this.cap !== that.cap ||
-          (this.name === null ? that.name !== null : this.name !== that.name) ||
-          !this.subs[0].equals(that.subs[0])
-        ) {
+        if (x.cap !== y.cap || (x.name === null ? y.name !== null : x.name !== y.name)) {
           return false
         }
         break
       }
       case Regexp.Op.PLB:
       case Regexp.Op.NLB: {
-        if (this.lb !== that.lb || !this.subs[0].equals(that.subs[0])) {
+        if (x.lb !== y.lb) {
           return false
         }
         break
