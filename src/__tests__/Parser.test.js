@@ -662,6 +662,103 @@ describe('nesting chosen by the pattern', () => {
   })
 })
 
+// Factoring removes one prefix per level from every alternative that is left. Go measures each
+// of them again after every removal, so a level costs the size of what it leaves and factoring
+// costs that once per level: seconds for a valid pattern of a megabyte. Here a removal costs
+// what it removes. Durations differ between machines, so the tests count the work instead.
+describe('cost of factoring', () => {
+  const nest = (open, core, close, depth) => open.repeat(depth) + core + close.repeat(depth)
+
+  // The number of times the size or the height of a regexp is measured while factor runs
+  const measuredInFactor = (pattern) => {
+    const { factor, calcSize, calcHeight } = Parser.prototype
+    let inFactor = 0
+    let measured = 0
+    Parser.prototype.factor = function (...args) {
+      inFactor++
+      try {
+        return factor.apply(this, args)
+      } finally {
+        inFactor--
+      }
+    }
+    for (const [name, original] of [
+      ['calcSize', calcSize],
+      ['calcHeight', calcHeight]
+    ]) {
+      Parser.prototype[name] = function (...args) {
+        if (inFactor > 0) measured++
+        return original.apply(this, args)
+      }
+    }
+    try {
+      Parser.parse(pattern, RE2Flags.PERL)
+    } finally {
+      Object.assign(Parser.prototype, { factor, calcSize, calcHeight })
+    }
+    return measured
+  }
+
+  it('does not measure the alternatives again after each removed prefix', () => {
+    // 10 alternatives share 300 dots: 300 levels, each removes a dot from all of them. The
+    // heights are tracked from 1000 regexps on, that is before the first alternative ends.
+    const shared = (levels) =>
+      Array.from({ length: 10 }, (_, i) => `${'.'.repeat(levels)}x${i}`).join('|')
+    expect(measuredInFactor(shared(300))).toBe(0)
+    expect(measuredInFactor(shared(900))).toBe(0)
+  })
+
+  it('still applies the height limit to what the alternatives contain', () => {
+    // .(((a)))x|.(((b)))y factors into cat{dot alt{cat{cap^k x} cat{cap^k y}}}: height k + 4
+    const pattern = (k) => `.${nest('(', 'a', ')', k)}x|.${nest('(', 'b', ')', k)}y`
+    expect(() => Parser.parse(pattern(996), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(pattern(997), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
+  })
+
+  it('still applies the size limit to what the alternatives contain', () => {
+    // Two alternatives of n * 1000 instructions each, under the limit one by one
+    const blocks = (c, n) => `${c}{1000}`.repeat(n)
+    for (const prefix of ['.', 'ab']) {
+      const pattern = (n) => `${prefix}${blocks('x', n)}|${prefix}${blocks('y', n)}`
+      expect(() => Parser.parse(pattern(699), RE2Flags.PERL)).not.toThrow()
+      expect(() => Parser.parse(pattern(700), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
+    }
+  })
+
+  it('shortens a literal without copying what is left of it', () => {
+    const parser = new Parser('', RE2Flags.PERL)
+    const literal = new Regexp(Regexp.Op.LITERAL)
+    literal.runes = [0x61, 0x62, 0x63, 0x64]
+
+    expect(parser.removeLeadingString(literal, 1)).toBe(literal)
+    expect(Array.from(literal.runes)).toEqual([0x62, 0x63, 0x64])
+    const storage = literal.runes.buffer
+
+    expect(parser.removeLeadingString(literal, 2)).toBe(literal)
+    expect(Array.from(literal.runes)).toEqual([0x64])
+    expect(literal.runes.buffer).toBe(storage)
+    expect(literal.op).toBe(Regexp.Op.LITERAL)
+
+    parser.removeLeadingString(literal, 1)
+    expect(literal.runes).toHaveLength(0)
+    expect(literal.op).toBe(Regexp.Op.EMPTY_MATCH)
+  })
+
+  it('keeps a shortened literal usable by the rest of the parser', () => {
+    // The literal left after factoring is appended to (maybeConcat), merged into a class
+    // (round 3) and compared (round 2 of an enclosing alternation).
+    const cases = [
+      ['abcd|abef', 'cat{str{ab}alt{str{cd}str{ef}}}'],
+      ['abc|abd', 'cat{str{ab}cc{0x63-0x64}}'],
+      ['(?:abc|abd)e|(?:abc|abd)f', 'cat{str{ab}cat{cc{0x63-0x64}cc{0x65-0x66}}}'],
+      ['(?i:abc|abd)', 'cat{strfold{AB}cc{0x43-0x44 0x63-0x64}}']
+    ]
+    for (const [pattern, expected] of cases) {
+      expect(dumpRegexp(Parser.parse(pattern, RE2Flags.PERL))).toEqual(expected)
+    }
+  })
+})
+
 describe('Flag interactions and rewinding', () => {
   it('should parse \\p correctly when PERL_X is disabled but UNICODE_GROUPS is enabled', () => {
     // If the rewind bug is present, the parser will fail to recognize \p{Any}

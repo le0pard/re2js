@@ -605,7 +605,38 @@ class Parser {
     this.checkHeight(re)
   }
 
+  // forgetLimits stands in for checkLimits where factor has removed a prefix
+  // from re. Go calls checkLimits there, which measures re again; a level of
+  // factoring then costs the size of everything it leaves behind, whatever it
+  // removed, and factoring costs that once per level (most of the time spent
+  // on .x|..x|...x|... or on alternatives that share a long run of dots).
+  //
+  // Measuring is not needed at that point. Removing a prefix makes a regexp
+  // no larger and no higher, and an alternative over a limit puts the regexp
+  // that will contain it over that limit too, where push checks it. What must
+  // not survive is the size and height recorded for re, which are now out of
+  // date. So the bookkeeping of checkLimits runs as usual, and the records are
+  // dropped instead of replaced: calcSize and calcHeight measure re again when
+  // the regexp that contains it is checked. No runes are added by factor, so
+  // the rune count is not looked at.
+  forgetLimits(re) {
+    if (this.tracksSize(re)) {
+      this.size.delete(re)
+    }
+    if (this.tracksHeight()) {
+      this.height.delete(re)
+    }
+  }
+
   checkSize(re) {
+    if (this.tracksSize(re) && this.calcSize(re, true) > Parser.MAX_SIZE) {
+      throw new RE2JSSyntaxException(Parser.ERR_LARGE)
+    }
+  }
+
+  // tracksSize reports whether the parser records the sizes of the regexps it
+  // builds. It first counts re in, which may be what makes it start.
+  tracksSize(re) {
     if (this.size === null) {
       // We haven't started tracking size yet.
       // Do a relatively cheap check to see if we need to start.
@@ -630,7 +661,7 @@ class Parser {
         }
       }
       if (this.numRegexp < Math.floor(Parser.MAX_SIZE / this.repeats)) {
-        return
+        return false
       }
 
       // We need to start tracking size.
@@ -641,10 +672,7 @@ class Parser {
         this.checkSize(reEx)
       }
     }
-
-    if (this.calcSize(re, true) > Parser.MAX_SIZE) {
-      throw new RE2JSSyntaxException(Parser.ERR_LARGE)
-    }
+    return true
   }
 
   // calcSize returns the compiled size of re, in instructions, and records it.
@@ -739,8 +767,17 @@ class Parser {
   }
 
   checkHeight(re) {
+    if (this.tracksHeight() && this.calcHeight(re, true) > Parser.MAX_HEIGHT) {
+      throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
+    }
+  }
+
+  // tracksHeight reports whether the parser records the heights of the regexps
+  // it builds, which it starts to do once there are enough of them to exceed
+  // the limit.
+  tracksHeight() {
     if (this.numRegexp < Parser.MAX_HEIGHT) {
-      return
+      return false
     }
     if (this.height === null) {
       this.height = new Map()
@@ -748,9 +785,7 @@ class Parser {
         this.checkHeight(reEx)
       }
     }
-    if (this.calcHeight(re, true) > Parser.MAX_HEIGHT) {
-      throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
-    }
+    return true
   }
 
   // calcHeight returns the height of re and records it. A recorded height is
@@ -1284,7 +1319,7 @@ class Parser {
         prefix.runes = f.str.slice(0, f.strlen)
         for (let j = f.start; j < i; j++) {
           array[j] = this.removeLeadingString(array[j], f.strlen)
-          this.checkLimits(array[j])
+          this.forgetLimits(array[j])
         }
         f.prefix = prefix
         suffixes = array.slice(f.start, i)
@@ -1347,7 +1382,7 @@ class Parser {
         for (let j = f.start; j < i; j++) {
           const reuse = j !== f.start // prefix came from sub[start]
           array[j] = this.removeLeadingRegexp(array[j], reuse)
-          this.checkLimits(array[j])
+          this.forgetLimits(array[j])
         }
         f.prefix = f.first
         suffixes = array.slice(f.start, i)
@@ -1471,7 +1506,16 @@ class Parser {
       return re
     }
     if (re.op === Regexp.Op.LITERAL) {
-      re.runes = re.runes.slice(n, re.runes.length)
+      // In Go: re.Rune = re.Rune[:copy(re.Rune, re.Rune[n:])]
+      // What is left of the runes is a view of the same storage, like a Go
+      // slice, not a copy of it: factor shortens the same literal once per
+      // level, and copying the rest each time would cost levels x length.
+      // Nothing else refers to this storage, and maybeConcat copies a literal
+      // that is not in a growable array before it appends to it.
+      if (!(re.runes instanceof Int32Array)) {
+        re.runes = new Int32Array(re.runes)
+      }
+      re.runes = re.runes.subarray(n)
       if (re.runes.length === 0) {
         re.op = Regexp.Op.EMPTY_MATCH
       }
