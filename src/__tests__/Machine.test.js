@@ -190,12 +190,13 @@ describe('Machine.add() uses an explicit stack (no recursion depth limit)', () =
   })
 
   it('restores capture slots in the right order for nested groups through the NFA', () => {
-    const re = RE2JS.compile('('.repeat(999) + 'a' + ')'.repeat(999))
+    // as deep as groups may nest (Parser.MAX_GROUP_DEPTH)
+    const re = RE2JS.compile('('.repeat(250) + 'a' + ')'.repeat(250))
     const m = re.matcher(nfaInput('a', 1000))
     expect(m.find()).toBe(true)
     expect(m.start()).toBe(1000)
     expect(m.group(1)).toBe('a')
-    expect(m.group(999)).toBe('a')
+    expect(m.group(250)).toBe('a')
     // a sibling group after a failed nested branch must not keep a stale position
     const re2 = RE2JS.compile('(?:(b)|(a))(c)?')
     const m2 = re2.matcher(nfaInput('a', 100000))

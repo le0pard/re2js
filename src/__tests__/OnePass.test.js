@@ -186,18 +186,24 @@ describe('Special cases', () => {
   })
 
   it('checks chains of empty instructions as long as the program limit allows', () => {
-    // 450 CAPTURE instructions lead to the rune and 450 more to the end of the text: about
-    // the longest chains a one-pass program (under 1000 instructions) can have. The check
-    // walks them with an explicit stack; the depth must not change what it computes.
-    const depth = 450
-    const re = RE2.compile(`^${'('.repeat(depth)}a${')'.repeat(depth)}$`)
+    // 900 instructions that consume nothing (300 empty groups, three each) lead to the rune:
+    // about the longest chain a one-pass program (under 1000 instructions) can have. The
+    // check walks it with an explicit stack; the length must not change what it computes.
+    const groups = 300
+    const re = RE2.compile(`^${'()'.repeat(groups)}a$`)
     expect(re.onepass).not.toBeNull()
 
     const match = re.findSubmatch('a')
-    expect(match).toHaveLength(depth + 1)
-    expect(match.every((group) => group === 'a')).toBe(true)
+    expect(match).toHaveLength(groups + 1)
+    expect(match[0]).toBe('a')
+    expect(match.slice(1).every((group) => group === '')).toBe(true)
     expect(re.findSubmatch('aa')).toBeNull()
     expect(re.findSubmatch('')).toBeNull()
+
+    // and nested as deep as groups may nest: 250 captures open before the rune, 250 close after
+    const nested = RE2.compile(`^${'('.repeat(250)}a${')'.repeat(250)}$`)
+    expect(nested.onepass).not.toBeNull()
+    expect(nested.findSubmatch('a').every((group) => group === 'a')).toBe(true)
 
     // a?a?a?... is ambiguous: the same walk, as deep, has to report that as well
     const ambiguous = RE2.compile(`^${'a?'.repeat(300)}$`)

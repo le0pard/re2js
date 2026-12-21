@@ -659,6 +659,32 @@ console.log(RE2JS.compile('a+b').programSize()) // Outputs: 5
 console.log(RE2JS.compile('(a+b?)').programSize()) // Outputs: 8
 ```
 
+### Limits on patterns
+
+To keep compiling a pattern from an untrusted source cheap, RE2JS rejects patterns that are too deep or too large. Hand-written patterns stay far below these limits.
+
+| Limit | Value | Error |
+| --- | --- | --- |
+| Nesting of groups (capturing, non-capturing, flag groups and lookbehinds alike) | 250 levels | `RE2JSSyntaxException`: expression nests too deeply |
+| Height of the parsed expression tree | 1000 levels | `RE2JSSyntaxException`: expression nests too deeply |
+| Size of the compiled program | 1,398,101 instructions (about 128 MB) | `RE2JSSyntaxException` or `RE2JSCompileException`: expression too large |
+| Counted repetition, including nested ones such as `(a{10}){100}` | 1000 copies | `RE2JSSyntaxException`: invalid repeat count |
+
+The parser estimates the program size while it reads the pattern and rejects most oversized patterns early; the compiler then counts the instructions it actually emits and stops at the same limit, which also applies to the combined program of an `RE2Set`.
+
+The limit on group nesting is specific to RE2JS: Go and RE2 accept deeper nesting. PCRE2 and the Rust `regex` crate use the same value.
+
+```js
+import { RE2JS, RE2JSSyntaxException } from 're2js'
+
+try {
+  RE2JS.compile('('.repeat(251) + 'a' + ')'.repeat(251))
+} catch (e) {
+  console.log(e instanceof RE2JSSyntaxException) // true
+  console.log(e.message) // error parsing regexp: expression nests too deeply
+}
+```
+
 ### Translating Regular Expressions
 
 RE2 and JavaScript write some things differently, and each has features the other lacks. The `translateRegExp()` method rewrites the parts of a JavaScript regular expression (a source string or a native `RegExp` object) that RE2 writes in another way. It does not turn any JavaScript regular expression into an RE2 one: what RE2 cannot do is still rejected, and a few constructs still behave as they do in RE2 (both are listed below).

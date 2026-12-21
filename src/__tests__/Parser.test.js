@@ -240,13 +240,13 @@ describe('.parse', () => {
     ['((((((((((x{2}){2}){2}){2}){2}){2}){2}){2}){2}))', null],
     ['((((((((((x{1}){2}){2}){2}){2}){2}){2}){2}){2}){2})', null],
 
-    // Valid nesting
+    // Valid nesting (Go has 999 here; groups nest at most Parser.MAX_GROUP_DEPTH deep)
     [
-      `${[...new Array(999)].map(() => '(').join('')}${[...new Array(999)].map(() => ')').join('')}`,
+      `${[...new Array(250)].map(() => '(').join('')}${[...new Array(250)].map(() => ')').join('')}`,
       null
     ],
     [
-      `${[...new Array(999)].map(() => '(?:').join('')}${[...new Array(999)].map(() => ')*').join('')}`,
+      `${[...new Array(250)].map(() => '(?:').join('')}${[...new Array(250)].map(() => ')*').join('')}`,
       null
     ],
     [`(${[...new Array(12345)].map(() => '|').join('')})`, 'cap{emp{}}'] // not nested at all
@@ -546,7 +546,9 @@ describe('nesting chosen by the pattern', () => {
   }
 
   describe('valid patterns at the nesting limit are walked without recursion', () => {
-    const deepAlternation = nest('(?:a|b', 'c', ')', 400)
+    // Groups nest at most 250 deep (Parser.MAX_GROUP_DEPTH); with three or four levels of
+    // the tree per group these patterns are still as high as the height limit allows.
+    const deepAlternation = nest('(?:a|b', 'c', ')*', 240)
     // [name, pattern, the watched functions the pattern is there for]
     const cases = [
       ['common leading regexp, 999 levels', dots(999), ['factor', 'calcHeight']],
@@ -556,18 +558,23 @@ describe('nesting chosen by the pattern', () => {
         ['factor', 'repeatIsValid']
       ],
       ['common literal prefix, 400 levels', increasing(400), ['factor', 'calcHeight']],
-      ['capture groups, 999 levels', nest('(', 'a', ')', 999), ['calcHeight']],
+      ['capture groups, 250 levels', nest('(', 'a', ')', 250), []],
       [
-        'alternations and concatenations, 990 levels',
-        nest('(?:a|b', 'c', ')', 495),
+        'repeated captures of alternations, 1000 levels',
+        nest('(a|b', 'c', ')*', 250),
         ['factor', 'calcHeight']
       ],
-      ['lookbehinds, 990 levels', nest('(?<=a', 'b', ')', 495), ['hasCapture', 'calcHeight']],
+      [
+        'alternations and concatenations, 500 levels',
+        nest('(?:a|b', 'c', ')', 250),
+        ['factor', 'calcHeight']
+      ],
+      ['lookbehinds, 750 levels', nest('(?<=a|b', 'c', ')', 250), ['hasCapture', 'calcHeight']],
       ['repeat count over a deep tree', `(?:${deepAlternation}){2}`, ['repeatIsValid']],
       [
-        // the product of the repeat counts makes the parser track the size from 1398 nodes on
+        // the product of the repeat counts makes the parser track the size from 139 nodes on
         'size tracking that starts over a deep tree',
-        `x{10}y{10}z{10}${nest('(?:a|b', 'c', ')', 495)}`,
+        `x{10}y{10}z{10}w{10}${nest('(?:a|b', 'c', ')*', 249)}`,
         ['calcSize']
       ],
       [
@@ -710,10 +717,14 @@ describe('cost of factoring', () => {
   })
 
   it('still applies the height limit to what the alternatives contain', () => {
-    // .(((a)))x|.(((b)))y factors into cat{dot alt{cat{cap^k x} cat{cap^k y}}}: height k + 4
-    const pattern = (k) => `.${nest('(', 'a', ')', k)}x|.${nest('(', 'b', ')', k)}y`
-    expect(() => Parser.parse(pattern(996), RE2Flags.PERL)).not.toThrow()
-    expect(() => Parser.parse(pattern(997), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
+    // T = (a|b(a|b(...)*)*)* with k groups is 4k high, and .Tx|.Ty factors into
+    // cat{dot alt{cat{T x} cat{T y}}}: height 4k + 3
+    const tree = (k) => nest('(a|b', 'c', ')*', k)
+    const pattern = (k) => `.${tree(k)}x|.${tree(k)}y`
+    expect(() => Parser.parse(pattern(249), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(pattern(250), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
+    // (250 groups are allowed; it is the height that is over)
+    expect(() => Parser.parse(tree(250), RE2Flags.PERL)).not.toThrow()
   })
 
   it('still applies the size limit to what the alternatives contain', () => {
@@ -1074,7 +1085,7 @@ describe('groups around a regexp that is already measured', () => {
 
   it('parses nested groups into the regexp of a single group', () => {
     const single = Parser.parse(`(?:${'a.'.repeat(50)})`, RE2Flags.PERL)
-    const nested = Parser.parse(nest('(?:', 'a.'.repeat(50), ')', 3000), RE2Flags.PERL)
+    const nested = Parser.parse(nest('(?:', 'a.'.repeat(50), ')', 250), RE2Flags.PERL)
     expect(dumpRegexp(nested)).toEqual(dumpRegexp(single))
   })
 
@@ -1100,15 +1111,20 @@ describe('groups around a regexp that is already measured', () => {
   })
 
   it('applies the size limit the same through any number of enclosing groups', () => {
-    const grouped = (n) => TRACKED + nest('(?:', `(${blocks(n)})`, ')', 500)
+    const grouped = (n) => TRACKED + nest('(?:', `(${blocks(n)})`, ')', 249)
     expect(() => Parser.parse(grouped(1396), RE2Flags.PERL)).not.toThrow()
     expect(() => Parser.parse(grouped(1397), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
   })
 
   it('applies the height limit the same through any number of enclosing groups', () => {
-    const grouped = (captures) => nest('(?:', nest('(', 'a', ')', captures), ')', 2000)
-    expect(() => Parser.parse(grouped(999), RE2Flags.PERL)).not.toThrow()
-    expect(() => Parser.parse(grouped(1000), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
+    // 50 captures around ...x|...y, which factors into one level per dot: as high as asked
+    const tall = (height) => {
+      const dots = '.'.repeat(height - 51)
+      return nest('(', `${dots}x|${dots}y`, ')', 50)
+    }
+    const grouped = (height) => nest('(?:', tall(height), ')', 200)
+    expect(() => Parser.parse(grouped(1000), RE2Flags.PERL)).not.toThrow()
+    expect(() => Parser.parse(grouped(1001), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
   })
 })
 
@@ -1160,19 +1176,21 @@ describe('concatenations that grow through nested groups', () => {
       (levels) => `${'a.(?:'.repeat(levels)}z${')b.'.repeat(levels)}`
     ]
   ])('costs the same per level however long the concatenation is: %s', (_name, pattern) => {
-    // lookups added by 500 more levels, early and late in the growth
-    const first = recordReads(pattern(1500)) - recordReads(pattern(1000))
-    const later = recordReads(pattern(3000)) - recordReads(pattern(2500))
+    // More regexps than MAX_HEIGHT in front, so that heights are recorded from the start
+    const pad = 'q.'.repeat(520)
+    // lookups added by 50 more levels, early and late in the growth
+    const first = recordReads(pad + pattern(100)) - recordReads(pad + pattern(50))
+    const later = recordReads(pad + pattern(250)) - recordReads(pad + pattern(200))
     expect(later).toBe(first)
     // a few lookups per level, not one per piece
-    expect(first).toBeLessThan(500 * 100)
+    expect(first).toBeLessThan(50 * 100)
   })
 
   it('builds the same regexp as without the groups', () => {
-    const flat = dumpRegexp(Parser.parse(`a.${'b.'.repeat(300)}`, RE2Flags.PERL))
-    const left = `${'(?:'.repeat(300)}a.${'b.)'.repeat(300)}`
+    const flat = dumpRegexp(Parser.parse(`a.${'b.'.repeat(250)}`, RE2Flags.PERL))
+    const left = `${'(?:'.repeat(250)}a.${'b.)'.repeat(250)}`
     expect(dumpRegexp(Parser.parse(left, RE2Flags.PERL))).toEqual(flat)
-    const right = `a.${'b.(?:'.repeat(299)}b.${')'.repeat(299)}`
+    const right = `a.${'b.(?:'.repeat(249)}b.${')'.repeat(249)}`
     expect(dumpRegexp(Parser.parse(right, RE2Flags.PERL))).toEqual(flat)
   })
 
@@ -1189,15 +1207,18 @@ describe('concatenations that grow through nested groups', () => {
   })
 
   it('takes the height of the highest part, and no level for a hoisted concatenation', () => {
-    // k nested captures are k + 1 high; the concatenation around them adds one level,
-    // however many groups it was built through
-    const captures = (k) => nest('(', 'a', ')', k)
-    const left = (k) => `(?:(?:${captures(k)}a.)b.)c.`
-    const right = (k) => `a.(?:b.(?:c.${captures(k)}))`
-    const deep = (k) => `${'(?:'.repeat(2000)}${captures(k)}${'b.)'.repeat(2000)}`
+    // 50 captures around ...x|...y, which factors into one level per dot: as high as asked.
+    // The concatenation around it adds one level, however many groups it was built through.
+    const tall = (height) => {
+      const dots = '.'.repeat(height - 51)
+      return nest('(', `${dots}x|${dots}y`, ')', 50)
+    }
+    const left = (h) => `(?:(?:${tall(h)}a.)b.)c.`
+    const right = (h) => `a.(?:b.(?:c.${tall(h)}))`
+    const deep = (h) => `${'(?:'.repeat(200)}${tall(h)}${'b.)'.repeat(200)}`
     for (const pattern of [left, right, deep]) {
-      expect(() => Parser.parse(pattern(998), RE2Flags.PERL)).not.toThrow()
-      expect(() => Parser.parse(pattern(999), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
+      expect(() => Parser.parse(pattern(999), RE2Flags.PERL)).not.toThrow()
+      expect(() => Parser.parse(pattern(1000), RE2Flags.PERL)).toThrow(Parser.ERR_NESTING_DEPTH)
     }
   })
 })
@@ -1225,22 +1246,23 @@ describe('rune count', () => {
 
   it('is the number of runes of a literal, whatever groups are around it', () => {
     expect(numRunes('a'.repeat(4000))).toBe(4000)
-    expect(numRunes(nest('(?:', 'a'.repeat(4000), ')', 4000))).toBe(4000)
-    expect(numRunes(nest('(', 'a'.repeat(100), ')', 500))).toBe(100)
+    expect(numRunes(nest('(?:', 'a'.repeat(4000), ')', 250))).toBe(4000)
+    expect(numRunes(nest('(', 'a'.repeat(100), ')', 250))).toBe(100)
     expect(numRunes(`(?:(?:abc)de|(?:fg))h`)).toBe(8)
   })
 
   it('does not reject a small literal inside many groups', () => {
-    // counted on every push, these 4000 runes came to more than MAX_RUNES (33,554,432)
-    const pattern = nest('(?:', 'a'.repeat(4000), ')', 4000)
+    // counted on each of the three pushes of every group, these 50,000 runes came to
+    // 37.5 million, more than MAX_RUNES (33,554,432)
+    const pattern = nest('(?:', 'a'.repeat(50000), ')', 250)
     expect(() => Parser.parse(pattern, RE2Flags.PERL)).not.toThrow()
-    expect(RE2JS.compile(pattern).matches('a'.repeat(4000))).toBe(true)
+    expect(RE2JS.compile(pattern).matches('a'.repeat(50000))).toBe(true)
   })
 
   it('counts a class once as well', () => {
     const plain = numRunes('[a-cx-z][d-f]')
     expect(plain).toBe(6)
-    expect(numRunes(nest('(?:', '[a-cx-z][d-f]', ')', 300))).toBe(plain)
+    expect(numRunes(nest('(?:', '[a-cx-z][d-f]', ')', 250))).toBe(plain)
     expect(numRunes(`(?:(?:[a-cx-z])(?:[d-f]))`)).toBe(plain)
   })
 
@@ -1257,6 +1279,100 @@ describe('rune count', () => {
       expect(() => Parser.parse('[a-c]'.repeat(50), RE2Flags.PERL)).not.toThrow()
       expect(() => Parser.parse('[a-c]'.repeat(51), RE2Flags.PERL)).toThrow(Parser.ERR_LARGE)
     })
+  })
+})
+
+// Every level of grouping makes the parser go over what the groups inside it have built (it
+// hoists their concatenations and alternations and factors the alternations again), so the
+// work is levels x contents and the levels have to be bounded. Go and RE2 do not bound them;
+// PCRE2 and the Rust regex crate do, at the same 250. See Parser.MAX_GROUP_DEPTH.
+describe('group nesting limit', () => {
+  const FLAGS = RE2Flags.PERL | RE2Flags.LOOKBEHIND
+  const nest = (open, core, close, depth) => open.repeat(depth) + core + close.repeat(depth)
+  const parseError = (pattern) => {
+    try {
+      Parser.parse(pattern, FLAGS)
+    } catch (e) {
+      return e
+    }
+    return null
+  }
+  const tooDeep = (pattern) => {
+    const error = parseError(pattern)
+    expect(error).toBeInstanceOf(RE2JSSyntaxException)
+    expect(error.message).toEqual(`error parsing regexp: ${Parser.ERR_NESTING_DEPTH}`)
+  }
+
+  it('is 250 levels', () => {
+    expect(Parser.MAX_GROUP_DEPTH).toBe(250)
+  })
+
+  it.each([
+    ['capturing groups', '(', 'a'],
+    ['non-capturing groups', '(?:', 'a'],
+    ['flag groups', '(?i:', 'a'],
+    ['positive lookbehinds', '(?<=', 'a'],
+    ['negative lookbehinds', '(?<!', 'a']
+  ])('allows 250 nested %s and rejects 251', (_name, open, core) => {
+    expect(parseError(nest(open, core, ')', 250))).toBeNull()
+    tooDeep(nest(open, core, ')', 251))
+    tooDeep(nest(open, core, ')', 100000))
+  })
+
+  it('counts groups of different kinds together', () => {
+    // 60 captures around 70 non-capturing groups around 60 flag groups around 60 lookbehinds
+    const mixed = (lookbehinds) =>
+      nest(
+        '(',
+        nest('(?:', nest('(?i:', nest('(?<=', 'a', ')', lookbehinds), ')', 60), ')', 70),
+        ')',
+        60
+      )
+    expect(parseError(mixed(60))).toBeNull()
+    tooDeep(mixed(61))
+    // a named group as the 251st
+    expect(parseError(nest('(', '(?P<n>a)', ')', 249))).toBeNull()
+    tooDeep(nest('(', '(?P<n>a)', ')', 250))
+  })
+
+  it('counts the groups that are open, not the groups of the pattern', () => {
+    expect(parseError('(a)'.repeat(5000))).toBeNull()
+    expect(parseError(nest('(?:', 'a', ')', 250).repeat(40))).toBeNull()
+    // two nests of 249 side by side inside one group: never more than 250 open
+    expect(parseError(`(${nest('(?:', 'a', ')', 249)}|${nest('(?:', 'b', ')', 249)})`)).toBeNull()
+    tooDeep(`(${nest('(?:', 'a', ')', 249)}|${nest('(?:', 'b', ')', 250)})`)
+  })
+
+  it('does not count what only looks like a group', () => {
+    expect(parseError(`${'(?i)'.repeat(1000)}a`)).toBeNull() // flags without a group
+    expect(parseError('\\('.repeat(1000))).toBeNull()
+    expect(parseError('[(]'.repeat(1000))).toBeNull()
+    expect(parseError(`\\Q${'('.repeat(1000)}\\E`)).toBeNull()
+  })
+
+  it('rejects the pattern at the parenthesis that goes too deep', () => {
+    // what follows is not looked at: a** is an error of its own
+    tooDeep(`${'('.repeat(251)}a**`)
+    expect(parseError(`${'('.repeat(250)}a**`).message).toContain(Parser.ERR_INVALID_REPEAT_OP)
+  })
+
+  it('bounds the patterns that cost levels x contents', () => {
+    // one more alternative, or one more piece, per level
+    const alternation = (levels) => `${'(?:'.repeat(levels)}q.${'|w.)'.repeat(levels)}`
+    const concatenation = (levels) => `${'a.(?:'.repeat(levels)}z${')'.repeat(levels)}`
+    for (const pattern of [alternation, concatenation]) {
+      expect(parseError(pattern(250))).toBeNull()
+      tooDeep(pattern(251))
+      tooDeep(pattern(50000))
+    }
+  })
+
+  it('applies to compile and to sets', () => {
+    expect(() => RE2JS.compile(nest('(', 'a', ')', 251))).toThrow(RE2JSSyntaxException)
+    expect(RE2JS.compile(nest('(', 'a', ')', 250)).matches('a')).toBe(true)
+    expect(() => RE2JS.compile(nest('(?<=', 'a', ')', 251), RE2JS.LOOKBEHINDS)).toThrow(
+      RE2JSSyntaxException
+    )
   })
 })
 
@@ -1364,13 +1480,13 @@ describe('Parser - Lookbehinds', () => {
     const parser = new Parser('(?<=a)', RE2Flags.LOOKBEHIND)
     const re = parser.parseInternal()
 
-    // Size of PLB = 2 + size(a) = 2 + 1 = 3
-    expect(parser.calcSize(re)).toBe(3)
+    // Size of PLB = 4 + size(a) = 4 + 1 = 5: what the compiler emits around the subexpression
+    expect(parser.calcSize(re)).toBe(5)
 
     const parserNested = new Parser('(?<=(?<!a))', RE2Flags.LOOKBEHIND)
     const reNested = parserNested.parseInternal()
 
-    // Size of PLB = 2 + size(NLB) = 2 + (2 + size(a)) = 5
-    expect(parserNested.calcSize(reNested)).toBe(5)
+    // Size of PLB = 4 + size(NLB) = 4 + (4 + size(a)) = 9
+    expect(parserNested.calcSize(reNested)).toBe(9)
   })
 })

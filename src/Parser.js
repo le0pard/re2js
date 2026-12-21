@@ -129,6 +129,24 @@ class Parser {
   // until we've allocated at least maxHeight Regexp structures.
   static MAX_HEIGHT = 1000
 
+  // MAX_GROUP_DEPTH is the maximum depth to which groups (capturing or not,
+  // flag groups and lookbehinds alike) may be nested.
+  //
+  // Go and RE2 have no such limit. They bound the height of the tree (Go) or
+  // nothing (RE2), and a non-capturing group adds no height. But every level
+  // of grouping makes the parser go over what the levels inside it have
+  // built: the concatenation or alternation of an inner group is hoisted into
+  // the one around it, which copies it, and an alternation is factored again
+  // from the start, because factoring a list twice is not the same as
+  // factoring it once. That work is (number of levels) x (size of the
+  // contents), quadratic in the length of a pattern such as
+  // (?:(?:(?:a|b)|c)|d)..., and it cannot be avoided without building other
+  // trees than Go does. So the number of levels is bounded instead, as PCRE2
+  // and the Rust regex crate do; the value is their default. Patterns written
+  // by people stay far below it: the comment on maxHeight above reports a
+  // deepest nesting of 128 in a large code base.
+  static MAX_GROUP_DEPTH = 250
+
   // maxSize is the maximum size of a compiled regexp in Insts.
   // It too is somewhat arbitrarily chosen, but the idea is to be large enough
   // to allow significant regexps while at the same time small enough that
@@ -571,6 +589,7 @@ class Parser {
     this.height = null // regexp height, for height limit check
     this.size = null // regexp compiled size, for size limit check
     this.nlb = 0 // Number of lookbehinds seen
+    this.groupDepth = 0 // number of groups that are open, for the nesting limit
   }
 
   // Allocate a Regexp, from the free list if possible.
@@ -767,7 +786,13 @@ class Parser {
         break
       }
       case Regexp.Op.PLB:
-      case Regexp.Op.NLB:
+      case Regexp.Op.NLB: {
+        // What Compiler.lookBehind emits around the subexpression: LB_WRITE,
+        // LB_CHECK and the two instructions of the non-greedy .* that starts
+        // the automaton of the lookbehind.
+        size = 4 + sizes.get(re.subs[0])
+        break
+      }
       case Regexp.Op.CAPTURE:
       case Regexp.Op.STAR: {
         // star can be 1+ or 2+; assume 2 pessimistically
@@ -1012,6 +1037,16 @@ class Parser {
     const re = this.newRegexp(op)
     re.flags = this.flags
     return this.push(re)
+  }
+
+  // leftParen pushes the marker of a group that the pattern opens and returns
+  // it. It fails if that nests groups deeper than MAX_GROUP_DEPTH.
+  leftParen() {
+    if (this.groupDepth >= Parser.MAX_GROUP_DEPTH) {
+      throw new RE2JSSyntaxException(Parser.ERR_NESTING_DEPTH)
+    }
+    this.groupDepth++
+    return this.op(Regexp.Op.LEFT_PAREN)
   }
 
   // repeat replaces the top stack element with itself repeated according to
@@ -1695,7 +1730,7 @@ class Parser {
               this.parsePerlFlags(t)
               break
             }
-            this.op(Regexp.Op.LEFT_PAREN).cap = ++this.numCap
+            this.leftParen().cap = ++this.numCap
             t.skip(1) // '('
             break
           case Codepoint.CODES['|']:
@@ -1904,7 +1939,7 @@ class Parser {
         throw new RE2JSSyntaxException(Parser.ERR_INVALID_NAMED_CAPTURE, s.substring(0, end + 1)) // "(?P<name>" or "(?<name>"
       }
       // Like ordinary capture, but named.
-      const re = this.op(Regexp.Op.LEFT_PAREN)
+      const re = this.leftParen()
       re.cap = ++this.numCap
       if (this.namedGroups[name]) {
         throw new RE2JSSyntaxException(Parser.ERR_DUPLICATE_NAMED_CAPTURE, name)
@@ -1961,7 +1996,7 @@ class Parser {
             }
             if (c === Codepoint.CODES[':']) {
               // Open new group
-              this.op(Regexp.Op.LEFT_PAREN)
+              this.leftParen()
             }
             this.flags = flags
             return
@@ -1977,17 +2012,15 @@ class Parser {
 
   // Lookbehinds parsing
   parsePosLookBehind() {
-    const re = this.newRegexp(Regexp.Op.LEFT_PAREN)
-    re.flags = this.flags
+    const re = this.leftParen()
     re.lb = ++this.nlb
-    return this.push(re)
+    return re
   }
 
   parseNegLookBehind() {
-    const re = this.newRegexp(Regexp.Op.LEFT_PAREN)
-    re.flags = this.flags
+    const re = this.leftParen()
     re.lb = -++this.nlb
-    return this.push(re)
+    return re
   }
 
   // parseVerticalBar handles a | in the input.
@@ -2063,6 +2096,7 @@ class Parser {
     if (re2.op !== Regexp.Op.LEFT_PAREN) {
       throw new RE2JSSyntaxException(Parser.ERR_UNEXPECTED_PAREN, this.wholeRegexp)
     }
+    this.groupDepth--
     // Restore flags at time of paren.
     this.flags = re2.flags
 
