@@ -184,4 +184,25 @@ describe('Special cases', () => {
     expect(re.onepass).not.toBeNull()
     expect(re.match(`l${longTarget}ng`)).toBe(true)
   })
+
+  it('checks chains of empty instructions as long as the program limit allows', () => {
+    // 450 CAPTURE instructions lead to the rune and 450 more to the end of the text: about
+    // the longest chains a one-pass program (under 1000 instructions) can have. The check
+    // walks them with an explicit stack; the depth must not change what it computes.
+    const depth = 450
+    const re = RE2.compile(`^${'('.repeat(depth)}a${')'.repeat(depth)}$`)
+    expect(re.onepass).not.toBeNull()
+
+    const match = re.findSubmatch('a')
+    expect(match).toHaveLength(depth + 1)
+    expect(match.every((group) => group === 'a')).toBe(true)
+    expect(re.findSubmatch('aa')).toBeNull()
+    expect(re.findSubmatch('')).toBeNull()
+
+    // a?a?a?... is ambiguous: the same walk, as deep, has to report that as well
+    const ambiguous = RE2.compile(`^${'a?'.repeat(300)}$`)
+    expect(ambiguous.onepass).toBeNull()
+    expect(ambiguous.match('a'.repeat(300))).toBe(true)
+    expect(ambiguous.match('a'.repeat(301))).toBe(false)
+  })
 })

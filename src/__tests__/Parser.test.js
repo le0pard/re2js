@@ -484,6 +484,184 @@ describe('large AST flat structures', () => {
   })
 })
 
+// GHSA-frmr-2xh4-93x3. The pattern chooses how deep these trees nest, and the JS call stack is
+// small, fixed and different in every engine and caller, so none of that nesting may be kept on
+// it. A stack overflow cannot be provoked portably (the same pattern passes with a larger
+// stack), so the tests count instead how deeply the functions that walk the tree are nested in
+// themselves: not at all.
+describe('nesting chosen by the pattern', () => {
+  const WATCHED = [
+    [Parser.prototype, ['factor', 'collapse', 'calcSize', 'calcHeight', 'repeatIsValid']],
+    [Parser, ['hasCapture']],
+    [Regexp.prototype, ['maxCap', 'equals']]
+  ]
+
+  // Runs fn and returns, for every watched function, the deepest it was nested in itself:
+  // 0 if it was not called, 1 if it never called itself, directly or through another function.
+  const selfNesting = (fn) => {
+    const deepest = {}
+    const restore = []
+    for (const [owner, names] of WATCHED) {
+      for (const name of names) {
+        const original = owner[name]
+        let depth = 0
+        deepest[name] = 0
+        owner[name] = function (...args) {
+          depth++
+          deepest[name] = Math.max(deepest[name], depth)
+          try {
+            return original.apply(this, args)
+          } finally {
+            depth--
+          }
+        }
+        restore.push(() => {
+          owner[name] = original
+        })
+      }
+    }
+    try {
+      fn()
+    } finally {
+      restore.forEach((undo) => undo())
+    }
+    return deepest
+  }
+
+  const FLAGS = RE2Flags.PERL | RE2Flags.LOOKBEHIND
+  const nest = (open, core, close, depth) => open.repeat(depth) + core + close.repeat(depth)
+  // One level of factoring per dot: .(.(.(...[xy])))
+  const dots = (k) => `${'.'.repeat(k)}x|${'.'.repeat(k)}y`
+  // One level of factoring per alternative: a(b|a(b|a(b|...)))
+  const increasing = (n) => Array.from({ length: n }, (_, i) => `${'a'.repeat(i + 1)}b`).join('|')
+
+  const parseError = (pattern) => {
+    try {
+      Parser.parse(pattern, FLAGS)
+    } catch (e) {
+      return e
+    }
+    return null
+  }
+
+  describe('valid patterns at the nesting limit are walked without recursion', () => {
+    const deepAlternation = nest('(?:a|b', 'c', ')', 400)
+    // [name, pattern, the watched functions the pattern is there for]
+    const cases = [
+      ['common leading regexp, 999 levels', dots(999), ['factor', 'calcHeight']],
+      [
+        'common leading repeat, 990 levels',
+        `${'[ab]{2}'.repeat(990)}x|${'[ab]{2}'.repeat(990)}y`,
+        ['factor', 'repeatIsValid']
+      ],
+      ['common literal prefix, 400 levels', increasing(400), ['factor', 'calcHeight']],
+      ['capture groups, 999 levels', nest('(', 'a', ')', 999), ['calcHeight']],
+      [
+        'alternations and concatenations, 990 levels',
+        nest('(?:a|b', 'c', ')', 495),
+        ['factor', 'calcHeight']
+      ],
+      ['lookbehinds, 990 levels', nest('(?<=a', 'b', ')', 495), ['hasCapture', 'calcHeight']],
+      ['repeat count over a deep tree', `(?:${deepAlternation}){2}`, ['repeatIsValid']],
+      [
+        // the product of the repeat counts makes the parser track the size from 1398 nodes on
+        'size tracking that starts over a deep tree',
+        `x{10}y{10}z{10}${nest('(?:a|b', 'c', ')', 495)}`,
+        ['calcSize']
+      ],
+      [
+        'equal deep leading regexps',
+        `(?:${deepAlternation})*x|(?:${deepAlternation})*y`,
+        ['factor', 'equals']
+      ]
+    ]
+
+    it.each(cases)('%s', (_name, pattern, exercised) => {
+      let re = null
+      const deepest = selfNesting(() => {
+        re = Parser.parse(pattern, FLAGS)
+        // RE2.compile asks for the number of groups; equals() is what factoring compares with.
+        re.maxCap()
+        re.equals(Parser.parse(pattern, FLAGS))
+      })
+
+      expect(re).not.toBeNull()
+      for (const [name, depth] of Object.entries(deepest)) {
+        expect(depth, name).toBeLessThanOrEqual(1)
+      }
+      for (const name of ['collapse', 'maxCap', 'equals', ...exercised]) {
+        expect(deepest[name], name).toBe(1)
+      }
+    })
+
+    it('exercises every watched function', () => {
+      const exercised = new Set(['collapse', 'maxCap', 'equals', ...cases.flatMap((c) => c[2])])
+      expect([...exercised].sort()).toEqual(WATCHED.flatMap(([, names]) => names).sort())
+    })
+
+    it('keeps the factored form', () => {
+      expect(dumpRegexp(Parser.parse(dots(3), FLAGS))).toEqual(
+        'cat{dnl{}cat{dnl{}cat{dnl{}cc{0x78-0x79}}}}'
+      )
+      expect(dumpRegexp(Parser.parse(increasing(3), FLAGS))).toEqual(
+        'cat{lit{a}alt{lit{b}cat{lit{a}alt{lit{b}str{ab}}}}}'
+      )
+    })
+  })
+
+  describe('factoring deeper than MAX_HEIGHT is a syntax error, not a stack overflow', () => {
+    const cases = [
+      ['common leading regexp, 5 KB', dots(2500)],
+      ['common leading regexp, 40 KB', dots(20000)],
+      ['common leading class', `${'[ab]'.repeat(3000)}x|${'[ab]'.repeat(3000)}(y)|q`],
+      ['common literal prefix', increasing(1100)],
+      ['inside a group', `q(?:${dots(1000)})*`]
+    ]
+
+    it.each(cases)('%s', (_name, pattern) => {
+      let error = null
+      const deepest = selfNesting(() => {
+        error = parseError(pattern)
+      })
+
+      expect(error).toBeInstanceOf(RE2JSSyntaxException)
+      expect(error.message).toEqual(`error parsing regexp: ${Parser.ERR_NESTING_DEPTH}`)
+      for (const [name, depth] of Object.entries(deepest)) {
+        expect(depth, name).toBeLessThanOrEqual(1)
+      }
+    })
+
+    it('rejects exactly the patterns whose factored form is too high', () => {
+      // dots(k) factors into k nested concatenations over [xy]: height k + 1
+      expect(Parser.MAX_HEIGHT).toBe(1000)
+      expect(parseError(dots(999))).toBeNull()
+      expect(parseError(dots(1000))).toBeInstanceOf(RE2JSSyntaxException)
+    })
+
+    it('stops factoring at the limit instead of at the end of the pattern', () => {
+      // Every level removes the leading dot of both alternatives. Factoring all the levels
+      // before the height is checked would cost time quadratic in the pattern (as in Go).
+      const removals = (k) => {
+        const original = Parser.prototype.removeLeadingRegexp
+        let calls = 0
+        Parser.prototype.removeLeadingRegexp = function (...args) {
+          calls++
+          return original.apply(this, args)
+        }
+        try {
+          expect(parseError(dots(k))).toBeInstanceOf(RE2JSSyntaxException)
+        } finally {
+          Parser.prototype.removeLeadingRegexp = original
+        }
+        return calls
+      }
+
+      expect(removals(5000)).toBe(2 * Parser.MAX_HEIGHT)
+      expect(removals(20000)).toBe(2 * Parser.MAX_HEIGHT)
+    })
+  })
+})
+
 describe('Flag interactions and rewinding', () => {
   it('should parse \\p correctly when PERL_X is disabled but UNICODE_GROUPS is enabled', () => {
     // If the rewind bug is present, the parser will fail to recognize \p{Any}

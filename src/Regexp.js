@@ -268,16 +268,19 @@ export class Regexp {
   }
 
   // maxCap() walks the regexp to find the maximum capture index.
+  // The walk keeps the pending subexpressions on an explicit stack rather than
+  // recursing, so it does not depend on the size of the JS call stack.
   maxCap() {
     let m = 0
-    if (this.op === Regexp.Op.CAPTURE) {
-      m = this.cap
-    }
-    if (this.subs !== null) {
-      for (let sub of this.subs) {
-        const n = sub.maxCap()
-        if (m < n) {
-          m = n
+    const stack = [this]
+    while (stack.length > 0) {
+      const re = stack.pop()
+      if (re.op === Regexp.Op.CAPTURE && m < re.cap) {
+        m = re.cap
+      }
+      if (re.subs !== null) {
+        for (let i = 0; i < re.subs.length; i++) {
+          stack.push(re.subs[i])
         }
       }
     }
@@ -285,91 +288,92 @@ export class Regexp {
   }
 
   // equals() returns true if this and that have identical structure.
+  // The pairs of subexpressions still to compare wait on an explicit stack
+  // rather than in recursive calls, for the same reason as in maxCap().
   equals(that) {
-    if (!(that !== null && that instanceof Regexp)) {
-      return false
-    }
-    if (this.op !== that.op) {
-      return false
-    }
-    switch (this.op) {
-      case Regexp.Op.END_TEXT: {
-        if ((this.flags & RE2Flags.WAS_DOLLAR) !== (that.flags & RE2Flags.WAS_DOLLAR)) {
-          return false
-        }
-        break
+    const stack = [this, that]
+    while (stack.length > 0) {
+      const y = stack.pop()
+      const x = stack.pop()
+      if (!(y !== null && y instanceof Regexp)) {
+        return false
       }
-      case Regexp.Op.LITERAL:
-      case Regexp.Op.CHAR_CLASS: {
-        if ((this.flags & RE2Flags.FOLD_CASE) !== (that.flags & RE2Flags.FOLD_CASE)) {
-          return false
-        }
-        if (this.runes === null && that.runes === null) {
+      if (x.op !== y.op) {
+        return false
+      }
+      switch (x.op) {
+        case Regexp.Op.END_TEXT: {
+          if ((x.flags & RE2Flags.WAS_DOLLAR) !== (y.flags & RE2Flags.WAS_DOLLAR)) {
+            return false
+          }
           break
         }
-        if (this.runes === null || that.runes === null) {
-          return false
-        }
-        if (this.runes.length !== that.runes.length) {
-          return false
-        }
-        for (let i = 0; i < this.runes.length; i++) {
-          if (this.runes[i] !== that.runes[i]) {
+        case Regexp.Op.LITERAL:
+        case Regexp.Op.CHAR_CLASS: {
+          if ((x.flags & RE2Flags.FOLD_CASE) !== (y.flags & RE2Flags.FOLD_CASE)) {
             return false
           }
-        }
-        break
-      }
-      case Regexp.Op.ALTERNATE:
-      case Regexp.Op.CONCAT: {
-        if (this.subs.length !== that.subs.length) {
-          return false
-        }
-        for (let i = 0; i < this.subs.length; ++i) {
-          if (!this.subs[i].equals(that.subs[i])) {
+          if (x.runes === null && y.runes === null) {
+            break
+          }
+          if (x.runes === null || y.runes === null) {
             return false
           }
+          if (x.runes.length !== y.runes.length) {
+            return false
+          }
+          for (let i = 0; i < x.runes.length; i++) {
+            if (x.runes[i] !== y.runes[i]) {
+              return false
+            }
+          }
+          break
         }
-        break
-      }
-      case Regexp.Op.STAR:
-      case Regexp.Op.PLUS:
-      case Regexp.Op.QUEST: {
-        if (
-          (this.flags & RE2Flags.NON_GREEDY) !== (that.flags & RE2Flags.NON_GREEDY) ||
-          !this.subs[0].equals(that.subs[0])
-        ) {
-          return false
+        case Regexp.Op.ALTERNATE:
+        case Regexp.Op.CONCAT: {
+          if (x.subs.length !== y.subs.length) {
+            return false
+          }
+          for (let i = 0; i < x.subs.length; ++i) {
+            stack.push(x.subs[i], y.subs[i])
+          }
+          break
         }
-        break
-      }
-      case Regexp.Op.REPEAT: {
-        if (
-          (this.flags & RE2Flags.NON_GREEDY) !== (that.flags & RE2Flags.NON_GREEDY) ||
-          this.min !== that.min ||
-          this.max !== that.max ||
-          !this.subs[0].equals(that.subs[0])
-        ) {
-          return false
+        case Regexp.Op.STAR:
+        case Regexp.Op.PLUS:
+        case Regexp.Op.QUEST: {
+          if ((x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY)) {
+            return false
+          }
+          stack.push(x.subs[0], y.subs[0])
+          break
         }
-        break
-      }
-      case Regexp.Op.CAPTURE: {
-        if (
-          this.cap !== that.cap ||
-          (this.name === null ? that.name !== null : this.name !== that.name) ||
-          !this.subs[0].equals(that.subs[0])
-        ) {
-          return false
+        case Regexp.Op.REPEAT: {
+          if (
+            (x.flags & RE2Flags.NON_GREEDY) !== (y.flags & RE2Flags.NON_GREEDY) ||
+            x.min !== y.min ||
+            x.max !== y.max
+          ) {
+            return false
+          }
+          stack.push(x.subs[0], y.subs[0])
+          break
         }
-        break
-      }
-      case Regexp.Op.PLB:
-      case Regexp.Op.NLB: {
-        if (this.lb !== that.lb || !this.subs[0].equals(that.subs[0])) {
-          return false
+        case Regexp.Op.CAPTURE: {
+          if (x.cap !== y.cap || (x.name === null ? y.name !== null : x.name !== y.name)) {
+            return false
+          }
+          stack.push(x.subs[0], y.subs[0])
+          break
         }
-        break
+        case Regexp.Op.PLB:
+        case Regexp.Op.NLB: {
+          if (x.lb !== y.lb) {
+            return false
+          }
+          stack.push(x.subs[0], y.subs[0])
+          break
+        }
       }
     }
     return true

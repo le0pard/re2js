@@ -44,6 +44,14 @@ describe('.compile', () => {
     [`${'('.repeat(1000)}a${')'.repeat(1000)}`, 'expression nests too deeply'],
     [`${'(?:'.repeat(999)}a${'|b)*'.repeat(999)}`, 'expression nests too deeply'],
     [`${'('.repeat(999)}a${')'.repeat(999)}`, null],
+    // GHSA-frmr-2xh4-93x3: factoring a common prefix nests once per level, here once per dot
+    [`${'.'.repeat(999)}x|${'.'.repeat(999)}y`, null],
+    [`${'.'.repeat(1000)}x|${'.'.repeat(1000)}y`, 'expression nests too deeply'],
+    [`${'.'.repeat(20000)}x|${'.'.repeat(20000)}y`, 'expression nests too deeply'],
+    [
+      Array.from({ length: 1100 }, (_, i) => `${'a'.repeat(i + 1)}b`).join('|'),
+      'expression nests too deeply'
+    ],
     ['(?<=a)b', 'invalid named capture: `(?<=a)b`'],
     ['(?<!a)b', 'invalid named capture: `(?<!a)b`']
   ]
@@ -96,6 +104,26 @@ describe('.compile (Linear-Time Lookbehinds Enabled)', () => {
     }
 
     compile()
+  })
+})
+
+describe('factored alternations at the nesting limit', () => {
+  it('compiles and matches a pattern that factors into 999 nested concatenations', () => {
+    const re = RE2.compile(`${'.'.repeat(999)}x|${'.'.repeat(999)}y`)
+    expect(re.match(`${'a'.repeat(999)}x`)).toBe(true)
+    expect(re.match(`${'a'.repeat(999)}y`)).toBe(true)
+    expect(re.match(`${'a'.repeat(999)}z`)).toBe(false)
+    expect(re.match(`${'a'.repeat(998)}x`)).toBe(false)
+  })
+
+  it('compiles and matches alternatives that share ever longer literal prefixes', () => {
+    const re = RE2.compile(
+      `^(?:${Array.from({ length: 400 }, (_, i) => `${'a'.repeat(i + 1)}b`).join('|')})$`
+    )
+    expect(re.match('ab')).toBe(true)
+    expect(re.match(`${'a'.repeat(400)}b`)).toBe(true)
+    expect(re.match(`${'a'.repeat(401)}b`)).toBe(false)
+    expect(re.match('b')).toBe(false)
   })
 })
 

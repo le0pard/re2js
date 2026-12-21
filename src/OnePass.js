@@ -142,16 +142,14 @@ const makeOnePass = (p) => {
   const onePassRunes = new Array(p.inst.length)
   const m = new Array(p.inst.length).fill(false)
 
-  const check = (pc) => {
-    let ok = true
+  // checkInst computes the match flag, the rune set and the next table of the instruction pc,
+  // once the instructions it leads to without consuming a rune have theirs. It returns false
+  // if the program is not one-pass.
+  const checkInst = (pc) => {
     const inst = p.inst[pc]
-    if (visitQueue.contains(pc)) return true
-    visitQueue.insert(pc)
-
     switch (inst.op) {
       case Inst.ALT:
       case Inst.ALT_MATCH: {
-        ok = check(inst.out) && check(inst.arg)
         let matchOut = m[inst.out]
         let matchArg = m[inst.arg]
         if (matchOut && matchArg) return false
@@ -182,7 +180,6 @@ const makeOnePass = (p) => {
       case Inst.CAPTURE:
       case Inst.EMPTY_WIDTH:
       case Inst.NOP: {
-        ok = check(inst.out)
         m[pc] = m[inst.out]
 
         onePassRunes[pc] = onePassRunes[inst.out]
@@ -261,7 +258,54 @@ const makeOnePass = (p) => {
         break
       }
     }
-    return ok
+    return true
+  }
+
+  // check verifies the instructions reachable from start without consuming a rune, each one
+  // after the instructions it leads to (out, then arg for an alternation), and reports whether
+  // all of them passed. Go's check calls itself for those; here the instructions that wait for
+  // their branches are kept on an explicit stack, so the walk does not depend on the size of
+  // the JS call stack. A failed instruction fails the whole program, so the walk stops there.
+  const check = (start) => {
+    const stack = [start]
+    const entered = [0] // number of branches of stack[i] that have been entered
+    while (stack.length > 0) {
+      const top = stack.length - 1
+      const pc = stack[top]
+      const inst = p.inst[pc]
+      if (entered[top] === 0) {
+        if (visitQueue.contains(pc)) {
+          stack.pop()
+          entered.pop()
+          continue
+        }
+        visitQueue.insert(pc)
+      }
+
+      let branches = 0
+      switch (inst.op) {
+        case Inst.ALT:
+        case Inst.ALT_MATCH:
+          branches = 2
+          break
+        case Inst.CAPTURE:
+        case Inst.EMPTY_WIDTH:
+        case Inst.NOP:
+          branches = 1
+          break
+      }
+      if (entered[top] < branches) {
+        stack.push(entered[top] === 0 ? inst.out : inst.arg)
+        entered[top]++
+        entered.push(0)
+        continue
+      }
+
+      stack.pop()
+      entered.pop()
+      if (!checkInst(pc)) return false
+    }
+    return true
   }
 
   instQueue.clear()
