@@ -687,6 +687,43 @@ try {
 }
 ```
 
+### Cost of matching
+
+RE2JS never backtracks, so a search takes time proportional to the length of the text. The factor in front is the pattern's, and three things make it large. They are the same in Go's `regexp` and in RE2.
+
+- **The size of the program.** A search can take up to (text length × `programSize()`) steps, and a short pattern can be a large program: a counted repetition is written out as copies.
+- **The number of groups.** Finding the groups of a match (`exec()`, `matchAll()`, `group()`, a replacement that uses `$1`) keeps a copy of every group's position for each path still being followed. That takes time and memory up to (paths × groups), on top of the above. `test()`, `matches()` and `RE2Set` do not find groups and do not pay for them.
+- **Loops over all matches.** `matchAll()`, `replaceAll()` and `split()` search again after every match. Each search is linear, but one that reads far ahead before settling for a short match reads the same text again the next time, so the loop as a whole can be quadratic.
+
+| Pattern | Text | Call | Cost |
+| --- | --- | --- | --- |
+| `[ab]*a[ab]{9}c` (program of 15) | 100,000 characters | `test()` | 1 ms |
+| `[ab]*a[ab]{900}c` (16 bytes, program of 906) | 100,000 characters | `test()` | 0.9 s |
+| `(a)\|(a)\|...\|b` with 4,000 groups (16 KB) | 3 characters | `exec()` | 21 ms, 340 MB |
+| the same with 16,000 groups (64 KB) | 3 characters | `exec()` | 0.3 s, 4.2 GB |
+| the same with 16,000 groups (64 KB) | 3 characters | `test()` | 22 ms |
+| `a*b\|a` | 10,000 times `a` | `matchAll()` | 1.1 s |
+| `a*b\|a` | 20,000 times `a` | `matchAll()` | 4.6 s |
+
+Measured with Node.js 24 on an Apple M3 Max.
+
+Patterns that people write stay far from this. If patterns come from an untrusted source, check them before use; if the text does, limit its length. The numbers below are only an example.
+
+```js
+import { RE2JS } from 're2js'
+
+const compileUntrusted = (pattern) => {
+  if (pattern.length > 1000) {
+    throw new Error('pattern too long')
+  }
+  const re = RE2JS.compile(pattern)
+  if (re.programSize() > 2000 || re.groupCount() > 50) {
+    throw new Error('pattern too complex')
+  }
+  return re
+}
+```
+
 ### Translating Regular Expressions
 
 RE2 and JavaScript write some things differently, and each has features the other lacks. The `translateRegExp()` method rewrites the parts of a JavaScript regular expression (a source string or a native `RegExp` object) that RE2 writes in another way. It does not turn any JavaScript regular expression into an RE2 one: what RE2 cannot do is still rejected, and a few constructs still behave as they do in RE2 (both are listed below).
