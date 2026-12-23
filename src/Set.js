@@ -31,6 +31,13 @@ class RE2Set {
       )
     }
     Utils.checkFlags(flags)
+    // NaN is what a missing setting turns into, and it is no budget at all: no comparison
+    // with it holds, so nothing would ever be over it
+    if (typeof maxMem !== 'number' || Number.isNaN(maxMem) || maxMem < 0) {
+      throw new TypeError(
+        `maxMem must be a number of bytes, not ${typeof maxMem === 'number' ? maxMem : Utils.typeName(maxMem)}`
+      )
+    }
     this.anchor = anchor
     this.jsFlags = flags
     this.maxMem = maxMem
@@ -62,6 +69,7 @@ class RE2Set {
       throw new RE2JSCompileException('Cannot add patterns after compile')
     }
     Utils.checkPattern(pattern)
+    pattern = Utils.toText(pattern)
 
     let fregex = pattern
     if ((this.jsFlags & PublicFlags.CASE_INSENSITIVE) !== 0) {

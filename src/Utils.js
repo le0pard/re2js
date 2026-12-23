@@ -46,9 +46,30 @@ class Utils {
     return []
   }
 
-  // Whether |value| is a string: a primitive, or a String object (from any realm)
+  /**
+   * Whether |value| is a string: a primitive, or a String object (from any realm)
+   * @param {unknown} value
+   * @returns {value is string}
+   */
   static isString(value) {
-    return typeof value === 'string' || Object.prototype.toString.call(value) === '[object String]'
+    if (typeof value === 'string') {
+      return true
+    }
+    // Only an object can be a String object; a number (a group index, say) is answered here
+    if (typeof value !== 'object' || value === null) {
+      return false
+    }
+    // The tag also recognizes a String object from another realm, but any object can give
+    // itself that tag (Symbol.toStringTag); only a String object has a string inside
+    if (Object.prototype.toString.call(value) !== '[object String]') {
+      return false
+    }
+    try {
+      String.prototype.valueOf.call(value)
+      return true
+    } catch {
+      return false
+    }
   }
 
   // A short description of |value| for error messages: "number", "null", "RegExp", ...
@@ -57,6 +78,15 @@ class Utils {
       return value === null ? 'null' : typeof value
     }
     return Object.prototype.toString.call(value).slice(8, -1)
+  }
+
+  // |value| as an error message shows it: a number or a string as it is, anything else by its
+  // type. A template would throw a TypeError of its own for a symbol or an object that has no
+  // toString, in place of the error it was written for.
+  static describe(value) {
+    return typeof value === 'number' || typeof value === 'string'
+      ? `${value}`
+      : Utils.typeName(value)
   }
 
   // Throws unless |pattern| is a string. Anything else (a RegExp object, a number) used to be
@@ -78,6 +108,54 @@ class Utils {
     }
   }
 
+  // The bytes of a byte array that is given as input. A plain array of numbers is read once,
+  // each number as the byte that a Uint8Array would hold (modulo 256, so that -61 is 0xC3, as
+  // re2j reads the signed bytes of Java). Every part of the engines then sees the same bytes:
+  // read where they were used, a number outside 0..255 was a byte to one part and not to
+  // another, and "abc" was not found in [120, 353, 98, 99].
+  static toBytes(input) {
+    return Array.isArray(input) ? Uint8Array.from(input) : input
+  }
+
+  // The text of a string that is given as a pattern or as input. A String object
+  // (new String('a')) is read as the string it holds, so that nothing further in has to know
+  // the two apart (typeof says "object" for one of them, and === compares them unequal).
+  // The string inside is taken, not what the object's toString() says, which it may have
+  // replaced.
+  static toText(value) {
+    return typeof value === 'string' ? value : String.prototype.valueOf.call(value)
+  }
+
+  // Positions in an input are kept as 32-bit integers, as in re2j (capture slots, the table
+  // of lookbehinds). A string cannot be too long for that, a Uint8Array can: past 2^31 bytes a
+  // match was reported at a negative index, or reading its groups threw.
+  static MAX_INPUT_LENGTH = 0x7fffffff
+
+  // Throws if an input of |length| is longer than positions can address.
+  static checkLength(length) {
+    if (length > Utils.MAX_INPUT_LENGTH) {
+      throw new RangeError(
+        `The input is too long: ${length} bytes, and at most ${Utils.MAX_INPUT_LENGTH} can be searched`
+      )
+    }
+  }
+
+  // Throws unless |value| is a string. |what| names it in the message: "The text to quote".
+  static checkString(value, what) {
+    if (!Utils.isString(value)) {
+      throw new TypeError(`${what} must be a string, not ${Utils.typeName(value)}`)
+    }
+  }
+
+  // Throws unless |replacement| is a replacement string or a replacer function.
+  static checkReplacement(replacement) {
+    if (typeof replacement !== 'function' && !Utils.isString(replacement)) {
+      throw new TypeError(
+        `The replacement must be a string or a function, not ${Utils.typeName(replacement)}`
+      )
+    }
+  }
+
   // Throws unless |flags| is a combination of the public flags. A string such as 'i' used to be
   // accepted and ignored, as a bitwise operation turns it into 0.
   static checkFlags(flags) {
@@ -88,7 +166,8 @@ class Utils {
       PublicFlags.DISABLE_UNICODE_GROUPS |
       PublicFlags.LONGEST_MATCH |
       PublicFlags.LOOKBEHINDS
-    if (!Number.isInteger(flags) || (flags & ~known) !== 0) {
+    // Compared as numbers: a bitwise test alone only sees the low 32 bits, and 2 ** 40 passed
+    if (!Number.isInteger(flags) || (flags & known) !== flags) {
       throw new RE2JSFlagsException(
         'Flags should only be a combination of MULTILINE, DOTALL, CASE_INSENSITIVE, DISABLE_UNICODE_GROUPS, LONGEST_MATCH, LOOKBEHINDS'
       )
@@ -98,7 +177,12 @@ class Utils {
   static isByteArray(input) {
     // The tag check also accepts a Uint8Array from another realm (an iframe, a vm context),
     // for which instanceof is false, and Node's Buffer, which is a Uint8Array.
-    return Array.isArray(input) || Object.prototype.toString.call(input) === '[object Uint8Array]'
+    // ArrayBuffer.isView is true only for a real view: an object that merely gives itself the
+    // tag (Symbol.toStringTag) is not a byte array.
+    return (
+      Array.isArray(input) ||
+      (ArrayBuffer.isView(input) && Object.prototype.toString.call(input) === '[object Uint8Array]')
+    )
   }
 
   // Returns true iff |c| is an ASCII letter or decimal digit.
@@ -243,7 +327,8 @@ class Utils {
    * @returns {string}
    */
   static quoteMeta(str) {
-    return str
+    Utils.checkString(str, 'The text to quote')
+    return Utils.toText(str)
       .split('') // A char loop is correct because all metacharacters fit in one UTF-16 code.
       .map((s) => {
         if (Utils.METACHARACTERS.indexOf(s) >= 0) {

@@ -325,19 +325,19 @@ class PrefilterTree {
       case Regexp.Op.CAPTURE:
       case Regexp.Op.PLUS:
         // The prefilter of the subexpression
-        return { sub: null }
+        return { result: void 0, subs: null, sub: null }
 
       case Regexp.Op.REPEAT:
         if (re.min >= 1) {
-          return { sub: null }
+          return { result: void 0, subs: null, sub: null }
         }
         return { result: new Prefilter(Prefilter.Type.NONE) }
 
       case Regexp.Op.CONCAT:
-        return { pf: new Prefilter(Prefilter.Type.AND), subs: [] }
+        return { result: void 0, pf: new Prefilter(Prefilter.Type.AND), subs: [] }
 
       case Regexp.Op.ALTERNATE:
-        return { pf: new Prefilter(Prefilter.Type.OR), subs: [] }
+        return { result: void 0, pf: new Prefilter(Prefilter.Type.OR), subs: [] }
 
       default:
         // Lookbehinds, anchors, classes and everything else require no particular string
@@ -346,7 +346,7 @@ class PrefilterTree {
   }
 
   static child(re, state, s) {
-    if (state.subs === void 0) {
+    if (state.subs === null) {
       state.sub = s
       return
     }
@@ -379,7 +379,7 @@ class PrefilterTree {
   }
 
   static leave(re, state) {
-    if (state.subs === void 0) {
+    if (state.subs === null) {
       return state.sub
     }
     const pf = state.pf

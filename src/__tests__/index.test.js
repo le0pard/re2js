@@ -1,5 +1,6 @@
 import { expect, describe, it } from 'vitest'
-import { RE2JS, re } from '../index.js'
+import { RE2JS, RE2Set, re } from '../index.js'
+import { MachineInput } from '../MachineInput.js'
 import { RE2Flags } from '../RE2Flags.js'
 import { MatcherInput } from '../MatcherInput.js'
 import { Utils } from '../Utils.js'
@@ -1588,5 +1589,411 @@ describe('argument types', () => {
 
   it.skipIf(!hasOtherRealm)('accepts byte arrays from another realm', () => {
     expect(RE2JS.compile('a').test(evalInOtherRealm('new Uint8Array([120, 97])'))).toBe(true)
+  })
+})
+
+// A byte array may be a plain array of numbers. It is read once as the bytes a Uint8Array
+// would hold; read where they were used, a number outside 0..255 was a byte to one part of
+// the engines and not to another.
+describe('a plain array of numbers is read as bytes', () => {
+  const everything = (re, input) => ({
+    test: re.test(input),
+    testExact: re.testExact(input),
+    exec: (() => {
+      const m = re.exec(input)
+      return m === null ? null : [m.index, ...m]
+    })(),
+    all: Array.from(re.matchAll(input), (m) => [m.index, ...m]),
+    split: re.split(input),
+    replaced: re.matcher(input).replaceAll('<$1>'),
+    set: (() => {
+      const set = new RE2Set()
+      set.add(re.pattern())
+      set.compile()
+      return set.match(input)
+    })()
+  })
+
+  it.each([
+    ['abc', [120, 353, 98, 99]], // 353 is the byte 97, "a"
+    ['a.c', [353, 98, 99]],
+    ['(a)b', [97 + 256, 98 - 256, 0, 97, 98]],
+    ['é', [-61, -87]], // the signed bytes of "é" in UTF-8
+    ['x(é+)', [120, -61, -87, 195, 169, 33]],
+    ['(?m)^a', [-61, -87, 97]],
+    ['\\ba', [353, 97]],
+    ['q.*w|ab', [97, 98, 353, 354]],
+    ['[^a]', [97.9, '98', null, void 0, Number.NaN]] // as Uint8Array.from reads them
+  ])('%s on %j', (pattern, numbers) => {
+    const re = RE2JS.compile(pattern)
+    expect(everything(re, numbers)).toEqual(everything(re, Uint8Array.from(numbers)))
+  })
+
+  it('finds the examples that were not found', () => {
+    expect(RE2JS.compile('abc').test([120, 353, 98, 99])).toBe(true)
+    expect(RE2JS.compile('é').test([-61, -87])).toBe(true)
+    expect(RE2JS.compile('a.c').exec([353, 98, 99]).index).toBe(0)
+  })
+
+  it('reads the array once for all the searches of a Matcher', () => {
+    const original = Uint8Array.from
+    let conversions = 0
+    Uint8Array.from = function (...args) {
+      if (Array.isArray(args[0])) conversions++
+      return original.apply(this, args)
+    }
+    try {
+      const numbers = Array.from({ length: 300 }, (_, i) => (i % 3 === 0 ? 97 : 32))
+      expect(Array.from(RE2JS.compile('(a)').matchAll(numbers))).toHaveLength(100)
+    } finally {
+      Uint8Array.from = original
+    }
+    expect(conversions).toBe(1)
+  })
+
+  it('hands back the array it was given, and takes frozen ones', () => {
+    const numbers = Object.freeze([120, 97])
+    const found = RE2JS.compile('a').exec(numbers)
+    expect(found.input).toBe(numbers)
+    expect(found.index).toBe(1)
+    expect(numbers).toEqual([120, 97])
+  })
+
+  it('gives a replacer function the array it was given', () => {
+    for (const input of [[120, 97], new Uint8Array([120, 97])]) {
+      let seen = null
+      const replaced = RE2JS.compile('(a)')
+        .matcher(input)
+        .replaceAll((...args) => {
+          seen = args[args.length - 1]
+          return 'b'
+        })
+      expect(replaced).toBe('xb')
+      expect(seen).toBe(input)
+    }
+  })
+
+  it('leaves a Uint8Array and a Buffer as they are', () => {
+    const bytes = new Uint8Array([120, 97])
+    expect(MachineInput.fromUTF8(bytes).bytes).toBe(bytes)
+    expect(MatcherInput.utf8(bytes).asBytes()).toBe(bytes)
+  })
+})
+
+// typeof says "object" for new String('a'), and === compares it unequal to 'a'. It is read as
+// the string it holds, once.
+describe('a String object is read as its string', () => {
+  it('as a pattern', () => {
+    const re = RE2JS.compile(new String('a(b)'))
+    expect(re.pattern()).toBe('a(b)')
+    expect(typeof re.pattern()).toBe('string')
+    expect(re.equals(RE2JS.compile('a(b)'))).toBe(true)
+    expect(re.exec('xab')[1]).toBe('b')
+    const set = new RE2Set()
+    set.add(new String('ab'))
+    set.compile()
+    expect(set.match('xab')).toEqual([0])
+  })
+
+  it('as input', () => {
+    const re = RE2JS.compile('(a)(?P<n>b)?')
+    const text = 'ab a'
+    const object = new String(text)
+    expect(re.test(object)).toBe(true)
+    expect(re.testExact(new String('ab'))).toBe(true)
+    expect(Array.from(re.matchAll(object), (m) => [...m])).toEqual(
+      Array.from(re.matchAll(text), (m) => [...m])
+    )
+    expect(re.matcher(object).replaceAll('<$1>')).toBe(re.matcher(text).replaceAll('<$1>'))
+    expect(re.split(object)).toEqual(re.split(text))
+    const m = re.matcher(object)
+    expect(m.find()).toBe(true)
+    expect(m.group(new String('n'))).toBe('b')
+    expect(m.start(new String('n'))).toBe(1)
+    expect(m.end(new String('n'))).toBe(2)
+  })
+
+  it('in translateRegExp', () => {
+    expect(RE2JS.translateRegExp(new String('a\\/b'))).toBe(RE2JS.translateRegExp('a\\/b'))
+    expect(RE2JS.translateRegExp(new String('(?<n>a)'))).toBe('(?P<n>a)')
+  })
+})
+
+describe('arguments of the wrong kind are refused by name', () => {
+  const odd = [123, null, void 0, true, {}, ['a'], /a/, Symbol('s'), 10n, Object.create(null)]
+
+  it('a replacement that is not a string or a function', () => {
+    for (const value of odd) {
+      const m = () => RE2JS.compile('(a)').matcher('a')
+      expect(() => m().replaceAll(value)).toThrow(TypeError)
+      expect(() => m().replaceAll(value)).toThrow(
+        /^The replacement must be a string or a function, not /
+      )
+      expect(() => m().replaceFirst(value)).toThrow(
+        /^The replacement must be a string or a function, not /
+      )
+      expect(() => m().replaceAll(value, true)).toThrow(
+        /^The replacement must be a string or a function, not /
+      )
+      const found = m()
+      found.find()
+      expect(() => found.appendReplacement(value)).toThrow(
+        /^The replacement must be a string, not /
+      )
+    }
+    expect(() => RE2JS.compile('a').matcher('a').replaceAll(123)).toThrow('not number')
+    expect(RE2JS.compile('a').matcher('a').replaceAll(new String('b'))).toBe('b')
+    expect(
+      RE2JS.compile('a')
+        .matcher('a')
+        .replaceAll(() => 123)
+    ).toBe('123')
+  })
+
+  it('a text to quote that is not a string', () => {
+    for (const value of odd) {
+      for (const call of [
+        () => RE2JS.quote(value),
+        () => RE2JS.quoteReplacement(value),
+        () => RE2JS.quoteReplacement(value, true)
+      ]) {
+        expect(call).toThrow(TypeError)
+        expect(call).toThrow(/^The text to quote must be a string, not /)
+      }
+    }
+    expect(RE2JS.quote(new String('a.b'))).toBe('a\\.b')
+    expect(RE2JS.quoteReplacement(new String('a$b'))).toBe('a$$b')
+  })
+
+  it('flags that are not a combination of the flags, however large', () => {
+    for (const flags of [2 ** 40, 2 ** 32, 2 ** 32 + 1, 2 ** 53, -1, 1.5, Number.NaN, Infinity]) {
+      expect(() => RE2JS.compile('a', flags), `${flags}`).toThrow(RE2JSFlagsException)
+      expect(() => new RE2Set(RE2Set.UNANCHORED, flags), `${flags}`).toThrow(RE2JSFlagsException)
+      expect(() => re(flags), `${flags}`).toThrow(RE2JSFlagsException)
+    }
+    // the template tag took anything that is not a number for no flags
+    for (const flags of ['i', null, true, {}, ['a', 'b']]) {
+      expect(() => re(flags)).toThrow(RE2JSFlagsException)
+    }
+    const all =
+      RE2JS.CASE_INSENSITIVE |
+      RE2JS.DOTALL |
+      RE2JS.MULTILINE |
+      RE2JS.DISABLE_UNICODE_GROUPS |
+      RE2JS.LONGEST_MATCH |
+      RE2JS.LOOKBEHINDS
+    expect(RE2JS.compile('a', all).flags()).toBe(all)
+    expect(re()`a`.flags()).toBe(0)
+    expect(re(void 0)`a`.flags()).toBe(0)
+    expect(re(RE2JS.DOTALL)`a.b`.flags()).toBe(RE2JS.DOTALL)
+  })
+
+  it('a limit of split that is not an integer', () => {
+    const comma = RE2JS.compile(',')
+    for (const limit of ['2', null, true, 1.5, Number.NaN, Infinity, {}, [1], 10n, Symbol('s')]) {
+      expect(() => comma.split('a,b,c', limit)).toThrow(TypeError)
+      expect(() => comma.split('a,b,c', limit)).toThrow(/^The limit must be an integer, not /)
+    }
+    expect(() => comma.split('a,b,c', 1.5)).toThrow('not 1.5')
+    expect(comma.split('a,b,,', 0)).toEqual(['a', 'b'])
+    expect(comma.split('a,b,,')).toEqual(['a', 'b'])
+    expect(comma.split('a,b,,', -1)).toEqual(['a', 'b', '', ''])
+    expect(comma.split('a,b,c', 2)).toEqual(['a', 'b,c'])
+  })
+
+  it('a memory budget of a set that is no budget', () => {
+    for (const maxMem of [Number.NaN, -1, '8388608', null, true, {}, 10n]) {
+      expect(() => new RE2Set(RE2Set.UNANCHORED, 0, maxMem)).toThrow(TypeError)
+      expect(() => new RE2Set(RE2Set.UNANCHORED, 0, maxMem)).toThrow(
+        /^maxMem must be a number of bytes, not /
+      )
+    }
+    for (const maxMem of [0, 1.5, 4096, Infinity]) {
+      const set = new RE2Set(RE2Set.UNANCHORED, 0, maxMem)
+      set.add('a')
+      set.add('b+')
+      set.compile()
+      expect(set.match('xbbx')).toEqual([1])
+    }
+  })
+
+  it('a group or a position that cannot be shown', () => {
+    // a template in the message threw a TypeError of its own for these
+    const m = RE2JS.compile('(a)').matcher('a')
+    expect(m.find()).toBe(true)
+    for (const value of [Symbol('s'), Object.create(null), 10n, {}, 1.5, Number.NaN]) {
+      expect(() => m.group(value)).toThrow(RE2JSGroupException)
+      expect(() => m.start(value)).toThrow(RE2JSGroupException)
+      expect(() => m.end(value)).toThrow(RE2JSGroupException)
+      expect(() => RE2JS.compile('a').matcher('a').find(value)).toThrow(RE2JSGroupException)
+    }
+    expect(() => m.group(Symbol('s'))).toThrow('Group index out of bounds: symbol')
+    expect(() => m.group(7)).toThrow('Group index out of bounds: 7')
+    expect(() => m.find(1.5)).toThrow('start index out of bounds: 1.5')
+  })
+})
+
+// Positions are 32-bit integers (capture slots, the table of lookbehinds), as in re2j. A
+// string cannot be too long for them; a Uint8Array can, and past 2^31 bytes a match was
+// reported at a negative index.
+describe('an input longer than positions can address', () => {
+  it('is refused', () => {
+    expect(Utils.MAX_INPUT_LENGTH).toBe(2 ** 31 - 1)
+    expect(() => Utils.checkLength(2 ** 31 - 1)).not.toThrow()
+    expect(() => Utils.checkLength(2 ** 31)).toThrow(RangeError)
+    expect(() => Utils.checkLength(2 ** 31)).toThrow(
+      'The input is too long: 2147483648 bytes, and at most 2147483647 can be searched'
+    )
+    // the end of the range that is searched is what counts
+    const bytes = new Uint8Array(8)
+    expect(() => MachineInput.fromUTF8(bytes, 0, 2 ** 31)).toThrow(RangeError)
+    expect(() => MachineInput.fromUTF8(bytes, 0, 2 ** 31 - 1)).not.toThrow()
+  })
+})
+
+// Other code on a page may have put properties on Object.prototype (prototype pollution).
+// An object that lacks a property of that name then seems to have it. The states of the tree
+// walks (RegexpWalker) were told apart by a missing "result" or "subs", and compiling threw.
+describe('a property on Object.prototype does not change what a pattern does', () => {
+  const run = () => {
+    const out = []
+    const record = (fn) => {
+      try {
+        out.push(JSON.stringify(fn()))
+      } catch (e) {
+        out.push(`throws ${e.constructor.name}: ${e.message}`)
+      }
+    }
+    record(() =>
+      Array.from(
+        RE2JS.compile('(?P<y>\\d{4})-(?P<m>\\d\\d)|(x+)(?:a|b){2,3}').matchAll(
+          '2026-12 xxab xxaba'
+        ),
+        (m) => [m.index, ...m, Object.keys(m.groups)]
+      )
+    )
+    record(() =>
+      RE2JS.compile('(?i)(a|b)*c$', RE2JS.MULTILINE).matcher('ABc\nabC').replaceAll('<$1>')
+    )
+    record(() => RE2JS.compile('(?<=a)b|foo.*bar', RE2JS.LOOKBEHINDS).split('xabyfoo-barz'))
+    record(() => RE2JS.compile('^(\\w+)\\s(\\w+)$').exec('hello world'))
+    record(() => {
+      const set = new RE2Set()
+      set.add('a+')
+      set.add('[[:alpha:]]x')
+      set.compile()
+      return set.match('caab ax')
+    })
+    record(() => RE2JS.translateRegExp(/(?<n>a)\/[^]/su))
+    return out
+  }
+
+  it.each([
+    'result',
+    'subs',
+    'sub',
+    'state',
+    'changed',
+    'pf',
+    'f',
+    'bra',
+    'type',
+    'op',
+    'runes',
+    'min',
+    'max',
+    'cap',
+    'name',
+    'flags',
+    'out',
+    'arg',
+    'slot',
+    'cost',
+    'str',
+    'groups',
+    'raw'
+  ])('named %s', (name) => {
+    const clean = run()
+    const polluted = []
+    for (const value of [1, 0, null, 'p', true, [], {}]) {
+      Object.defineProperty(Object.prototype, name, {
+        value,
+        configurable: true,
+        enumerable: true,
+        writable: true
+      })
+      try {
+        polluted.push(run())
+      } finally {
+        delete Object.prototype[name]
+      }
+    }
+    for (const results of polluted) {
+      expect(results).toEqual(clean)
+    }
+  })
+})
+
+// Object.prototype.toString says "[object String]" or "[object Uint8Array]" for any object
+// that gives itself that tag (Symbol.toStringTag). Such an object is not text to search.
+describe('objects that only claim to be a string or a byte array', () => {
+  const fakeBytes = { [Symbol.toStringTag]: 'Uint8Array', length: 2, 0: 97, 1: 98 }
+  const fakeString = { [Symbol.toStringTag]: 'String', length: 2 }
+
+  it('are not taken as input', () => {
+    const p = RE2JS.compile('(a)(b)?')
+    for (const fake of [fakeBytes, fakeString]) {
+      for (const call of [
+        () => p.test(fake),
+        () => p.exec(fake),
+        () => p.matcher(fake),
+        () => p.split(fake),
+        () => [...p.matchAll(fake)]
+      ]) {
+        expect(call).toThrow(TypeError)
+        expect(call).toThrow(/input must be a string or a byte array/)
+      }
+    }
+  })
+
+  it('are not taken as a pattern, a replacement or a text to quote', () => {
+    expect(() => RE2JS.compile(fakeString)).toThrow(/pattern must be a string/)
+    expect(() => RE2JS.compile('a').matcher('a').replaceAll(fakeString)).toThrow(
+      /replacement must be a string or a function/
+    )
+    expect(() => RE2JS.quote(fakeString)).toThrow(/text to quote must be a string/)
+  })
+
+  it('a String object is read by the string inside, whatever its toString says', () => {
+    const odd = Object.assign(new String('a'), { toString: () => 'zzz' })
+    expect(RE2JS.compile(odd).pattern()).toBe('a')
+    expect(RE2JS.compile('^a$').test(odd)).toBe(true)
+    expect(
+      RE2JS.compile('a')
+        .matcher('a')
+        .replaceAll(Object.assign(new String('b'), { toString: () => 'c' }))
+    ).toBe('b')
+  })
+
+  it('real byte views of other kinds are still taken or refused as before', () => {
+    class Bytes extends Uint8Array {}
+    expect(RE2JS.compile('a').test(Bytes.from([120, 97]))).toBe(true)
+    const shared = new Uint8Array(new SharedArrayBuffer(2))
+    shared[1] = 97
+    expect(RE2JS.compile('a').test(shared)).toBe(true)
+    for (const other of [
+      new Int8Array([97]),
+      new Uint8ClampedArray([97]),
+      new Uint16Array([97]),
+      new ArrayBuffer(1),
+      new DataView(new ArrayBuffer(1))
+    ]) {
+      expect(() => RE2JS.compile('a').test(other)).toThrow(/input must be a string or a byte array/)
+    }
+  })
+
+  it.skipIf(!hasOtherRealm)('a String object from another realm is still a string', () => {
+    expect(RE2JS.compile('a').test(evalInOtherRealm('new String("xa")'))).toBe(true)
+    expect(RE2JS.compile(evalInOtherRealm('new String("a")')).pattern()).toBe('a')
   })
 })

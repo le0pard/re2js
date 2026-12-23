@@ -361,7 +361,8 @@ class Compiler {
     }
   }
 
-  // enter returns the walk state for a node with subexpressions.
+  // enter returns the walk state for a node with subexpressions. Every state has a result
+  // of its own, undefined: this walk never ends one early (see RegexpWalker).
   enter(re) {
     switch (re.op) {
       case Regexp.Op.PLB:
@@ -369,12 +370,12 @@ class Compiler {
       case Regexp.Op.STAR:
       case Regexp.Op.PLUS:
       case Regexp.Op.QUEST:
-        return { sub: null }
+        return { result: void 0, sub: null }
       case Regexp.Op.CAPTURE:
-        return { bra: this.cap(re.cap << 1), sub: null }
+        return { result: void 0, bra: this.cap(re.cap << 1), sub: null }
       case Regexp.Op.CONCAT:
       case Regexp.Op.ALTERNATE:
-        return { f: null }
+        return { result: void 0, f: null }
       default:
         throw new RE2JSCompileException('regexp: unhandled case in compile')
     }

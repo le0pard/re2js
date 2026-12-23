@@ -52,6 +52,7 @@ class MachineUTF8Input extends MachineInputBase {
 
   constructor(bytes, start = 0, end = bytes.length, contextEnd = end) {
     super()
+    Utils.checkLength(end)
     this.bytes = bytes
     this.start = start
     this.end = end
@@ -345,11 +346,12 @@ class MachineInput {
   // |contextEnd| is where the text around the input ends, when the input stops before it
   // (see MachineInputBase).
   static fromUTF8(bytes, start = 0, end = bytes.length, contextEnd = end) {
-    return new MachineUTF8Input(bytes, start, end, contextEnd)
+    return new MachineUTF8Input(Utils.toBytes(bytes), start, end, contextEnd)
   }
 
   static fromUTF16(charSequence, start = 0, end = void 0, contextEnd = void 0) {
     Utils.checkInput(charSequence)
+    charSequence = Utils.toText(charSequence)
     end = end ?? charSequence.length
     return new MachineUTF16Input(charSequence, start, end, contextEnd ?? end)
   }

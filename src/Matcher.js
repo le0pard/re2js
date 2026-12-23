@@ -45,6 +45,8 @@ class Matcher {
    * @returns {string} the quoted string
    */
   static quoteReplacement(str, javaMode = false) {
+    Utils.checkString(str, 'The text to quote')
+    str = Utils.toText(str)
     if (javaMode) {
       // Java mode escape '\' and '$' with a backslash
       if (str.indexOf('\\') < 0 && str.indexOf('$') < 0) {
@@ -194,7 +196,7 @@ class Matcher {
    * @returns {number}
    */
   start(group = 0) {
-    if (typeof group === 'string') {
+    if (Utils.isString(group)) {
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -213,7 +215,7 @@ class Matcher {
    * @returns {number}
    */
   end(group = 0) {
-    if (typeof group === 'string') {
+    if (Utils.isString(group)) {
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -245,7 +247,7 @@ class Matcher {
    * @returns {string|null}
    */
   group(group = 0) {
-    if (typeof group === 'string') {
+    if (Utils.isString(group)) {
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -295,7 +297,7 @@ class Matcher {
   loadGroup(group) {
     // Java's int parameter rules out fractions and NaN, which would index the wrong slot here.
     if (!Number.isInteger(group) || group < 0 || group > this.patternGroupCount) {
-      throw new RE2JSGroupException(`Group index out of bounds: ${group}`)
+      throw new RE2JSGroupException(`Group index out of bounds: ${Utils.describe(group)}`)
     }
 
     if (!this.hasMatch) {
@@ -358,7 +360,7 @@ class Matcher {
     if (start !== null) {
       // Java's int parameter rules out fractions, NaN and strings, which would corrupt positions.
       if (!Number.isInteger(start) || start < 0 || start > this.matcherInputLength) {
-        throw new RE2JSGroupException(`start index out of bounds: ${start}`)
+        throw new RE2JSGroupException(`start index out of bounds: ${Utils.describe(start)}`)
       }
       this.reset()
       return this.genMatch(start, 0)
@@ -457,6 +459,8 @@ class Matcher {
    * @private
    */
   appendReplacement(replacement, javaMode = false) {
+    Utils.checkString(replacement, 'The replacement')
+    replacement = Utils.toText(replacement)
     let res = ''
     const s = this.start()
     const e = this.end()
@@ -689,11 +693,14 @@ class Matcher {
    * @private
    */
   replace(replacement, all = true, javaMode = false) {
+    Utils.checkReplacement(replacement)
     let res = ''
 
     this.reset()
 
     const isFunc = typeof replacement === 'function'
+    // a String object is read as the string it holds
+    const template = isFunc ? '' : Utils.toText(replacement)
 
     let originalInput = null
 
@@ -702,16 +709,17 @@ class Matcher {
       if (this.groupCount() >= Matcher.MAX_REPLACER_ARGS) {
         throw new RE2JSGroupException('Too many capture groups to safely invoke replacer function')
       }
-      // Resolve the original input reference exactly once outside the hot loop
+      // Resolve the original input reference exactly once outside the hot loop: the string, or
+      // the byte array as it was given (a plain array of numbers is searched in a copy)
       originalInput = this.matcherInput.isUTF8Encoding()
-        ? this.matcherInput.asBytes()
+        ? this.matcherInput.asGiven()
         : this.matcherInput.asCharSequence()
     }
 
     while (this.find()) {
       res += isFunc
         ? this.appendReplacementFunc(replacement, originalInput)
-        : this.appendReplacement(replacement, javaMode)
+        : this.appendReplacement(template, javaMode)
 
       if (!all) {
         break

@@ -127,6 +127,7 @@ class RE2JS {
   static compile(regex, flags = 0) {
     Utils.checkPattern(regex)
     Utils.checkFlags(flags)
+    regex = Utils.toText(regex)
     let fregex = regex
     if ((flags & RE2JS.CASE_INSENSITIVE) !== 0) {
       fregex = `(?i)${fregex}`
@@ -306,11 +307,20 @@ class RE2JS {
    * {@code limit > 0}, at most limit strings are returned. The final string contains the remainder
    * of the input, possibly including additional matches of the pattern.
    *
-   * @param {string} input the input string to be split
-   * @param {number} [limit=0] the limit
+   * @param {string|number[]|Uint8Array} input the input string or byte array to be split
+   * @param {number} [limit=0] the limit, an integer: at most that many pieces if it is positive;
+   *   as many as there are otherwise, without trailing empty strings if it is 0
+   * @throws {TypeError} if the limit is not an integer
    * @returns {string[]} the split strings
    */
   split(input, limit = 0) {
+    // A limit that is not an integer was compared as it came: '2' counted as 2, true as 1,
+    // and null, NaN or 1.5 as "no limit, keep trailing empty strings"
+    if (!Number.isInteger(limit)) {
+      throw new TypeError(
+        `The limit must be an integer, not ${typeof limit === 'number' ? limit : Utils.typeName(limit)}`
+      )
+    }
     const m = this.matcher(input)
 
     const result = []
@@ -467,7 +477,10 @@ function re(stringsOrFlags, ...values) {
     return RE2JS.compile(pattern)
   }
 
-  const flags = typeof stringsOrFlags === 'number' ? stringsOrFlags : 0
+  // re() and re(undefined) mean no flags. Anything else that is not a combination of the flags
+  // is refused here, as RE2JS.compile() refuses it: re('i') used to be taken for no flags.
+  const flags = /** @type {number} */ (stringsOrFlags === void 0 ? 0 : stringsOrFlags)
+  Utils.checkFlags(flags)
 
   return (strings, ...tagValues) => {
     const pattern = String.raw(strings, ...tagValues)
