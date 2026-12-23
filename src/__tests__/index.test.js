@@ -2030,9 +2030,6 @@ describe('objects that only claim to be a string or a byte array', () => {
   it('real byte views of other kinds are still taken or refused as before', () => {
     class Bytes extends Uint8Array {}
     expect(RE2JS.compile('a').test(Bytes.from([120, 97]))).toBe(true)
-    const shared = new Uint8Array(new SharedArrayBuffer(2))
-    shared[1] = 97
-    expect(RE2JS.compile('a').test(shared)).toBe(true)
     for (const other of [
       new Int8Array([97]),
       new Uint8ClampedArray([97]),
@@ -2042,6 +2039,14 @@ describe('objects that only claim to be a string or a byte array', () => {
     ]) {
       expect(() => RE2JS.compile('a').test(other)).toThrow(/input must be a string or a byte array/)
     }
+  })
+
+  // A page has no SharedArrayBuffer unless it is cross-origin isolated, as the pages of the
+  // browser tests are not
+  it.skipIf(typeof SharedArrayBuffer === 'undefined')('bytes in shared memory are taken', () => {
+    const shared = new Uint8Array(new SharedArrayBuffer(2))
+    shared[1] = 97
+    expect(RE2JS.compile('a').test(shared)).toBe(true)
   })
 
   it.skipIf(!hasOtherRealm)('a String object from another realm is still a string', () => {

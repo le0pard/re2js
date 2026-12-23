@@ -40,6 +40,15 @@ export default defineConfig({
         }
       },
       {
+        // The test pages are cross-origin isolated, as a page must be to have
+        // SharedArrayBuffer: browsers hide it from pages that do not send these two headers.
+        // Everything the pages load comes from this server, so nothing is blocked by them.
+        server: {
+          headers: {
+            'Cross-Origin-Opener-Policy': 'same-origin',
+            'Cross-Origin-Embedder-Policy': 'require-corp'
+          }
+        },
         test: {
           name: 'browser',
           include: ['src/__tests__/**/*.test.js'],
