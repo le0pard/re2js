@@ -827,17 +827,17 @@ Here is a [benchmark running 30,000 short strings](src/__tests__/re2.bench.js) t
 
 | Benchmark Scenario      | Pattern Example            | Result                      | RE2JS (Pure JS) | RE2-Node (C++) |
 | :---------------------- | :------------------------- | :-------------------------- | --------------: | -------------: |
-| **Simple Literal**      | `/damage/`                 | `re2js` is **14.4x** faster |         0.77 ms |       11.07 ms |
-| **ReDoS Attempt**       | `/(a+)+!/`                 | `re2js` is **12.6x** faster |         1.13 ms |       14.23 ms |
-| **Deep State Machine**  | `/([0-9]+(/[0-9]+)+)/`     | `re2js` is **5.9x** faster  |         2.39 ms |       14.06 ms |
-| **Greedy Wildcard**     | `/enters.*battlefield/`    | `re2js` is **4.1x** faster  |         2.91 ms |       11.83 ms |
-| **Lazy Wildcard**       | `/enters.*?battlefield/`   | `re2js` is **4.1x** faster  |         2.91 ms |       11.82 ms |
-| **Word Boundaries**     | `/\b(Flying\|First...)\b/` | `re2js` is **2.5x** faster  |         5.59 ms |       13.81 ms |
-| **Massive Alternation** | `/White\|Blue\|Black.../`  | `re2js` is **2.4x** faster  |         5.57 ms |       13.18 ms |
-| **Bounded Repetition**  | `/[A-Z][a-z]{5,15}/`       | `re2js` is **2.2x** faster  |         5.61 ms |       12.17 ms |
-| **Case Insensitive**    | `/(?i)swamp/`              | `re2js` is **1.4x** faster  |        10.36 ms |       14.21 ms |
+| **Simple Literal**      | `/damage/`                 | `re2js` is **16.0x** faster |         0.66 ms |       10.61 ms |
+| **ReDoS Attempt**       | `/(a+)+!/`                 | `re2js` is **13.4x** faster |         1.03 ms |       13.77 ms |
+| **Deep State Machine**  | `/([0-9]+(/[0-9]+)+)/`     | `re2js` is **5.7x** faster  |         2.38 ms |       13.67 ms |
+| **Lazy Wildcard**       | `/enters.*?battlefield/`   | `re2js` is **4.0x** faster  |         2.82 ms |       11.24 ms |
+| **Greedy Wildcard**     | `/enters.*battlefield/`    | `re2js` is **3.9x** faster  |         2.87 ms |       11.16 ms |
+| **Word Boundaries**     | `/\b(Flying\|First...)\b/` | `re2js` is **2.4x** faster  |         5.53 ms |       13.31 ms |
+| **Massive Alternation** | `/White\|Blue\|Black.../`  | `re2js` is **2.2x** faster  |         5.83 ms |       12.54 ms |
+| **Bounded Repetition**  | `/[A-Z][a-z]{5,15}/`       | `re2js` is **2.1x** faster  |         5.58 ms |       11.82 ms |
+| **Case Insensitive**    | `/(?i)swamp/`              | `re2js` is **1.3x** faster  |        10.83 ms |       13.74 ms |
 
-Measured on an Apple M3 Max with macOS 27.3, Node.js 24.14.0, `re2js` 2.12.0 and `re2` 1.27.2 (December 2026). Times are the mean of one pass over the 30,000 strings (each benchmark measures for 2 seconds after a 1 second warm-up); each figure is the median of four runs, which agreed within about 2%. The benchmark also checks that both libraries find the same matches.
+Measured on an Apple M3 Max with macOS 27.3.1, Node.js 24.14.0, `re2js` 2.13.0 and `re2` 1.27.2 (December 2026). Times are the mean of one pass over the 30,000 strings (each benchmark measures for 2 seconds after a 1 second warm-up); each figure is the median of four runs, which agreed within about 7%. The benchmark also checks that both libraries find the same matches.
 
 **Takeaways:**
 
