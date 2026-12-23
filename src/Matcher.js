@@ -108,6 +108,10 @@ class Matcher {
     // that find()/group() loops stay linear. null when the pattern has no lookbehinds.
     /** @type {import('./Machine.js').LookbehindState|null} */
     this.lookbehindState = null
+    // What the prefilter has found in the current input, carried in the same way. null when
+    // the pattern has no prefilter.
+    /** @type {import('./Prefilter.js').PrefilterState|null} */
+    this.prefilterState = null
 
     if (input instanceof MatcherInputBase) {
       this.resetMatcherInput(input)
@@ -172,6 +176,12 @@ class Matcher {
       this.lookbehindState.reset()
     } else {
       this.lookbehindState = this.patternInput.re2().createLookbehindState()
+    }
+    // So is what the prefilter has found.
+    if (this.prefilterState !== null) {
+      this.prefilterState.reset()
+    } else {
+      this.prefilterState = this.patternInput.re2().createPrefilterState()
     }
     this.reset()
     return this
@@ -392,7 +402,8 @@ class Matcher {
         this.matcherInputLength,
         anchor,
         1,
-        this.lookbehindState
+        this.lookbehindState,
+        this.prefilterState
       )
 
     const ok = res[0]
@@ -569,6 +580,7 @@ class Matcher {
     const groupCount = this.patternGroupCount
     let res = ''
     let i = 0
+    let noMoreGt = false // no ">" from i on, for "$<name>"
     while (i < replacement.length) {
       const dollar = replacement.indexOf('$', i)
       if (dollar < 0) {
@@ -608,8 +620,11 @@ class Matcher {
         }
         i += 1 + digits
       } else if (c === Codepoint.CODES['<'] && this.hasNamedGroups) {
-        const gt = replacement.indexOf('>', i + 2)
+        // A ">" that is not found from here is not found from further on either: without
+        // this, a replacement of many "$<" and no ">" was searched to its end at every one
+        const gt = noMoreGt ? -1 : replacement.indexOf('>', i + 2)
         if (gt < 0) {
+          noMoreGt = true
           res += '$<'
           i += 2
         } else {

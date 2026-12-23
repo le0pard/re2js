@@ -3,6 +3,7 @@ import { Parser } from '../Parser.js'
 import { PrefilterTree, Prefilter, AhoCorasick } from '../Prefilter.js'
 import { RE2Flags } from '../RE2Flags.js'
 import { RE2JS } from '../index.js'
+import { Machine } from '../Machine.js'
 import { MachineInput } from '../MachineInput.js'
 import { Utils } from '../Utils.js'
 
@@ -247,9 +248,9 @@ describe('Prefilter Aho-Corasick Automaton', () => {
       for (let k = 0; k < 10; k++) {
         const text = word(12)
         const expected = unique.some((w) => text.includes(w))
-        expect(ac16.searchUTF16(text, 0, text.length)).toBe(expected)
+        expect(ac16.searchUTF16(text, 0, text.length) >= 0).toBe(expected)
         const bytes = Utils.stringToUtf8ByteArray(text)
-        expect(ac8.searchUTF8(bytes, 0, bytes.length)).toBe(expected)
+        expect(ac8.searchUTF8(bytes, 0, bytes.length) >= 0).toBe(expected)
       }
     }
   })
@@ -346,5 +347,164 @@ describe('Prefilter size and cost bounds', () => {
     expect(count(re.re2().prefilter ?? new Prefilter(Prefilter.Type.NONE))).toBeLessThan(200)
     expect(re.test('zz w19999x')).toBe(true)
     expect(re.test('zz w5 w5 w5')).toBe(false)
+  })
+})
+
+// The prefilter looks through the rest of the input to say whether a match can begin there.
+// Asked afresh after every match of a loop, it looked for a string that is not in the input
+// to the end each time, and the loop took the square of the input. It now keeps what its
+// searches found (PrefilterState), and the searches of a loop go through the input once.
+describe('The prefilter goes through an input once, however often it is asked', () => {
+  // The characters that literal searches go over while fn runs: String indexOf, the byte
+  // search of a UTF-8 input, and the automaton for sets of strings
+  const scanned = (fn) => {
+    const utf8 = Object.getPrototypeOf(MachineInput.fromUTF8(new Uint8Array(0)))
+    const originals = {
+      stringIndexOf: String.prototype.indexOf,
+      bytesIndexOf: utf8.indexOf,
+      searchUTF16: AhoCorasick.prototype.searchUTF16,
+      searchUTF8: AhoCorasick.prototype.searchUTF8
+    }
+    let total = 0
+    String.prototype.indexOf = function (needle, from = 0) {
+      const found = originals.stringIndexOf.call(this, needle, from)
+      total += (found < 0 ? this.length : found + needle.length) - from
+      return found
+    }
+    utf8.indexOf = function (source, target, from = 0) {
+      const found = originals.bytesIndexOf.call(this, source, target, from)
+      total += (found < 0 ? this.end : found + target.length) - from
+      return found
+    }
+    for (const name of ['searchUTF16', 'searchUTF8']) {
+      AhoCorasick.prototype[name] = function (text, start, end) {
+        const found = originals[name].call(this, text, start, end)
+        total += (found < 0 ? end : found) - start
+        return found
+      }
+    }
+    try {
+      fn()
+    } finally {
+      String.prototype.indexOf = originals.stringIndexOf
+      utf8.indexOf = originals.bytesIndexOf
+      AhoCorasick.prototype.searchUTF16 = originals.searchUTF16
+      AhoCorasick.prototype.searchUTF8 = originals.searchUTF8
+    }
+    return total
+  }
+  const withoutPrefilter = (re, fn) => {
+    const re2 = re.re2()
+    const saved = re2.prefilter
+    re2.prefilter = null
+    try {
+      return fn()
+    } finally {
+      re2.prefilter = saved
+    }
+  }
+
+  it.each([
+    ['(?:https?|ftp)://\\S+|www\\.\\S+', 'www.example.com '],
+    ['(?:foo|bar).*baz|qux', 'qux'],
+    ['foo.*bar|baz', 'baz '],
+    ['q.*w|ab', 'ab'],
+    ['(?:abc|abd)x.*y|(?:k|l)m', 'km ']
+  ])('%s over 2,000 matches', (pattern, piece) => {
+    const re = RE2JS.compile(pattern)
+    expect(re.re2().prefilter).not.toBe(null)
+    const text = piece.repeat(2000)
+    const bytes = Utils.stringToUtf8ByteArray(text)
+    const spans = (input) => Array.from(re.matchAll(input), (m) => [m.index, m[0].length])
+    const want = withoutPrefilter(re, () => spans(text))
+    expect(want).toHaveLength(2000)
+    for (const input of [text, bytes]) {
+      let have = null
+      // a few passes over the input in all; asked afresh it was a thousand
+      expect(
+        scanned(() => {
+          have = spans(input)
+        })
+      ).toBeLessThan(8 * text.length)
+      expect(have).toEqual(want)
+    }
+    expect(scanned(() => re.matcher(text).replaceAll('-'))).toBeLessThan(8 * text.length)
+    expect(scanned(() => re.split(text))).toBeLessThan(8 * text.length)
+    expect(re.matcher(text).replaceAll('-')).toBe(
+      withoutPrefilter(re, () => re.matcher(text).replaceAll('-'))
+    )
+  })
+
+  it('still spares the engines the rest of a text that cannot match', () => {
+    // one match, then a long stretch without the string that every match needs: the second
+    // search of the loop is answered by the prefilter
+    const re = RE2JS.compile('\\w+: disk (\\w+)')
+    const text = `error: disk full\n${'lorem ipsum dolor sit amet '.repeat(2000)}`
+    const { match } = Machine.prototype
+    let searches = 0
+    Machine.prototype.match = function (...args) {
+      searches++
+      return match.apply(this, args)
+    }
+    try {
+      expect(Array.from(re.matchAll(text), (m) => m[1])).toEqual(['full'])
+    } finally {
+      Machine.prototype.match = match
+    }
+    expect(searches).toBe(1)
+    expect(re.test(text.slice(20))).toBe(false)
+  })
+
+  it('answers with what it has found as a search from that position would', () => {
+    // A fixed seed: the test is the same on every run and machine
+    let seed = 20261224
+    const random = (n) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff
+      return seed % n
+    }
+    const patterns = [
+      'ab.*cd|x',
+      '(?:ab|cd)e.*f|g+h',
+      'abc',
+      '(?:ab|ba)+c|(?:aa|bb)d',
+      'a.*b.*c|cc'
+    ]
+    for (let round = 0; round < 200; round++) {
+      const re = RE2JS.compile(patterns[round % patterns.length])
+      const prefilter = re.re2().prefilter
+      let text = ''
+      for (let i = random(40); i > 0; i--) text += 'abcdefghx '[random(10)]
+      const bytes = Utils.stringToUtf8ByteArray(text)
+      for (const input of [MachineInput.fromUTF16(text), MachineInput.fromUTF8(bytes)]) {
+        const state = re.re2().createPrefilterState()
+        for (let i = 0; i < 30; i++) {
+          // mostly forwards, as a loop over all matches goes; sometimes back
+          const pos = random(text.length + 1)
+          expect(prefilter.eval(input, pos, state), `${re.pattern()} in ${text} from ${pos}`).toBe(
+            prefilter.eval(input, pos)
+          )
+        }
+      }
+    }
+  })
+
+  it('is not asked without that memory by a search that begins later', () => {
+    const re2 = RE2JS.compile('foo.*bar|baz').re2()
+    const original = re2.prefilter.eval
+    let asked = 0
+    re2.prefilter.eval = function (...args) {
+      asked++
+      return original.apply(this, args)
+    }
+    const input = MachineInput.fromUTF16('baz foo-bar baz')
+    expect(re2.executeEngine(input, 4, RE2Flags.UNANCHORED, 2)).toEqual([4, 11])
+    expect(asked).toBe(0)
+    expect(re2.executeEngine(input, 0, RE2Flags.UNANCHORED, 2)).toEqual([0, 3])
+    expect(asked).toBe(1)
+    expect(
+      re2.executeEngine(input, 4, RE2Flags.UNANCHORED, 2, null, re2.createPrefilterState())
+    ).toEqual([4, 11])
+    expect(asked).toBe(2)
+    re2.prefilter.eval = original
   })
 })

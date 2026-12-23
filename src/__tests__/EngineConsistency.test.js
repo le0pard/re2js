@@ -12,6 +12,7 @@ import { RE2JS } from '../index.js'
 import { MachineInput } from '../MachineInput.js'
 import { MatcherInput } from '../MatcherInput.js'
 import { Backtracker } from '../Backtracker.js'
+import { OnePass } from '../OnePass.js'
 import { Utils } from '../Utils.js'
 import { runEngines } from '../__utils__/engines.js'
 import { RE2JSCompileException, RE2JSSyntaxException } from '../exceptions.js'
@@ -342,6 +343,10 @@ describe('the submatches of a located match are those of one search with every s
             Backtracker.execute(re, span(), start, at, ncap),
             `backtracker ${message}`
           ).toEqual(want)
+        }
+        if (re.onepass !== null && start === 0) {
+          // a one-pass match begins at position 0
+          expect(OnePass.execute(re, span(), 0, at, ncap), `onepass ${message}`).toEqual(want)
         }
         const matcherInput =
           encoding === 'utf16' ? MatcherInput.utf16(text) : MatcherInput.utf8(bytes)

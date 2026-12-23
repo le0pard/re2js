@@ -2200,7 +2200,10 @@ class Parser {
   parseNamedClass(t, cc) {
     // (Go precondition check deleted.)
     const start = t.pos()
-    const end = this.posixClassEnd(start)
+    // The ":]" is looked for after the "[:", as in Go and RE2: "[:]" is not a name without
+    // one, and [[:] is the class of "[" and ":". re2j begins at the ":" of "[:" and takes
+    // "[:]" for a name that it then does not know.
+    const end = this.posixClassEnd(start + 2)
     if (end < 0) {
       return false
     }

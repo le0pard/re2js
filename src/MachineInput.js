@@ -30,12 +30,12 @@ class MachineInputBase {
     return this.end - this.start
   }
 
-  hasString() {
-    return false
+  indexOfString() {
+    return -1
   }
 
-  hasAnyString() {
-    return false
+  indexOfAnyString() {
+    return -1
   }
 
   // Helper for the exact-literal fast-path execution router
@@ -58,19 +58,26 @@ class MachineUTF8Input extends MachineInputBase {
     this.contextEnd = contextEnd
   }
 
-  hasString(prefilter, pos) {
+  // The position at or after |pos| where the string of |prefilter| first occurs, or -1.
+  indexOfString(prefilter, pos) {
     const target = prefilter.bytes
-    if (target.length === 0) return true
+    if (target.length === 0) return pos
 
     // Reuse the high-speed indexOf method already implemented below
     const idx = this.indexOf(this.bytes, target, this.start + pos)
-    return idx !== -1 && idx <= this.end - target.length
+    return idx !== -1 && idx <= this.end - target.length ? idx - this.start : -1
   }
 
   // Executes a high-speed, single - pass search for multiple literal strings
   // simultaneously using an Aho-Corasick automaton.
-  hasAnyString(prefilter, pos) {
-    return prefilter.automaton8().searchUTF8(this.bytes, this.start + pos, this.end)
+  //
+  // Returns a position at or after |pos| such that one of the strings of |prefilter| occurs
+  // at or after it (it need not be where that string begins), or -1 if none occurs.
+  indexOfAnyString(prefilter, pos) {
+    const automaton = prefilter.automaton8()
+    const end = automaton.searchUTF8(this.bytes, this.start + pos, this.end)
+    // the string that ends at |end| begins at most the longest of them before it
+    return end < 0 ? -1 : Math.max(pos, end - automaton.maxLength - this.start)
   }
 
   // Returns the rune at the specified index; the units are
@@ -166,7 +173,7 @@ class MachineUTF8Input extends MachineInputBase {
     if (pos > this.start && pos <= this.end) {
       // The rune before pos, decoded like Go's utf8.DecodeLastRune.
       let start = pos - 1
-      r1 = this.bytes[start--]
+      r1 = this.bytes[start--] & 0xff
       if (r1 >= 128) {
         let lim = pos - 4
         if (lim < this.start) {
@@ -191,7 +198,8 @@ class MachineUTF8Input extends MachineInputBase {
     } else if (pos < this.contextEnd) {
       // Past the input but inside the text around it. Only an ASCII byte can be a word
       // character or a newline, which is all that the context is about.
-      r2 = this.bytes[pos] < 0x80 ? this.bytes[pos] : Unicode.RUNE_ERROR
+      const b = this.bytes[pos] & 0xff
+      r2 = b < 0x80 ? b : Unicode.RUNE_ERROR
     }
     return Utils.emptyOpContext(r1, r2)
   }
@@ -254,15 +262,21 @@ class MachineUTF16Input extends MachineInputBase {
     this.contextEnd = contextEnd
   }
 
-  hasString(prefilter, pos) {
+  // The position at or after |pos| where the string of |prefilter| first occurs, or -1.
+  indexOfString(prefilter, pos) {
     const idx = this.charSequence.indexOf(prefilter.str, this.start + pos)
-    return idx !== -1 && idx <= this.end - prefilter.str.length
+    return idx !== -1 && idx <= this.end - prefilter.str.length ? idx - this.start : -1
   }
 
   // Executes a high-speed, single - pass search for multiple literal strings
   // simultaneously using an Aho-Corasick automaton.
-  hasAnyString(prefilter, pos) {
-    return prefilter.automaton16().searchUTF16(this.charSequence, this.start + pos, this.end)
+  //
+  // Returns a position at or after |pos| such that one of the strings of |prefilter| occurs
+  // at or after it (it need not be where that string begins), or -1 if none occurs.
+  indexOfAnyString(prefilter, pos) {
+    const automaton = prefilter.automaton16()
+    const end = automaton.searchUTF16(this.charSequence, this.start + pos, this.end)
+    return end < 0 ? -1 : Math.max(pos, end - automaton.maxLength - this.start)
   }
 
   // Returns the rune at the specified index; the units are

@@ -14,7 +14,7 @@ permissions: {}
 
 jobs:
   fuzz:
-    name: 'Fuzz (engines, sets, JS RegExp, Go regexp)'
+    name: 'Fuzz (engines, sets, JS RegExp, Go regexp, scaling)'
     runs-on: ubuntu-latest
     timeout-minutes: 50
     permissions:
@@ -42,7 +42,7 @@ jobs:
           go-version-file: 'tools/fuzz/go-oracle/go.mod'
           cache: false
 
-      # Seven and a half minutes per fuzzer (four of them), with a new random seed every night
+      # Seven and a half minutes per fuzzer (five of them), with a new random seed every night
       # (printed first). A failure prints the case shrunk to a minimal pattern and input, and the
       # command that replays it.
       - name: Fuzz

@@ -5,7 +5,7 @@ import { MachineInput } from './MachineInput.js'
 import { DFA } from './DFA.js'
 import { Backtracker } from './Backtracker.js'
 import { OnePass } from './OnePass.js'
-import { PrefilterTree, Prefilter } from './Prefilter.js'
+import { PrefilterTree, Prefilter, PrefilterState } from './Prefilter.js'
 import { Compiler } from './Compiler.js'
 import { Simplify } from './Simplify.js'
 import { Parser } from './Parser.js'
@@ -188,9 +188,16 @@ class RE2 {
     return this.prog.numLb > 0 ? new LookbehindState(this.prog) : null
   }
 
+  // Returns a fresh PrefilterState for repeated searches over one input, or null when the
+  // regexp has no prefilter. See PrefilterState in Prefilter.js.
+  createPrefilterState() {
+    return this.prefilter !== null ? new PrefilterState(this.prefilter.slots) : null
+  }
+
   // |lbState| (optional) carries the lookbehind automata between successive calls over the same
   // input; only the NFA engine uses it, and it is the only engine that runs regexps with lookbehinds.
-  executeEngine(input, pos, anchor, ncap, lbState = null) {
+  // |pfState| (optional) carries what the prefilter has found in the same input.
+  executeEngine(input, pos, anchor, ncap, lbState = null, pfState = null) {
     // LITERAL FAST PATH
     // If the entire regex is just a literal string (and no nested capture boundaries are requested),
     // bypass all state machines and execute via V8's blistering fast native indexOf
@@ -201,8 +208,19 @@ class RE2 {
     // PREFILTER FAST PATH
     // If the unanchored query requires specific literal strings (e.g. "a.*b"),
     // verify those strings exist using high-speed JS string searches before waking up the state engines.
-    if (this.prefilter !== null && anchor === RE2Flags.UNANCHORED) {
-      if (!this.prefilter.eval(input, pos)) {
+    //
+    // The prefilter looks through the rest of the input. A search that is one of many over
+    // the same input brings |pfState|, in which the prefilter keeps what it found, so that
+    // all of them together go through the input once (see PrefilterState). Without it only a
+    // search that begins at the start of the input asks: asked afresh after every match, the
+    // prefilter made a loop over all matches take the square of the input. Not asking is
+    // always right, as the prefilter only saves the engines work.
+    if (
+      this.prefilter !== null &&
+      anchor === RE2Flags.UNANCHORED &&
+      (pos === 0 || pfState !== null)
+    ) {
+      if (!this.prefilter.eval(input, pos, pfState)) {
         return null
       }
     }
@@ -354,7 +372,7 @@ class RE2 {
     return this.executeEngine(machineInput, start, at, 2 * ngroup, lbState)
   }
 
-  matchMachineInput(input, start, end, anchor, ngroup, lbState = null) {
+  matchMachineInput(input, start, end, anchor, ngroup, lbState = null, pfState = null) {
     if (start > end) {
       return [false, null]
     }
@@ -362,7 +380,7 @@ class RE2 {
       ? MachineInput.fromUTF16(input.asCharSequence(), 0, end)
       : MachineInput.fromUTF8(input.asBytes(), 0, end)
 
-    const groupMatch = this.executeEngine(machineInput, start, anchor, 2 * ngroup, lbState)
+    const groupMatch = this.executeEngine(machineInput, start, anchor, 2 * ngroup, lbState, pfState)
 
     if (groupMatch === null) {
       return [false, null]
@@ -412,9 +430,10 @@ class RE2 {
 
     const input = MachineInput.fromUTF16(src)
     const lbState = this.createLookbehindState()
+    const pfState = this.createPrefilterState()
     let numReplaces = 0
     while (searchPos <= src.length) {
-      const a = this.executeEngine(input, searchPos, RE2Flags.UNANCHORED, 2, lbState)
+      const a = this.executeEngine(input, searchPos, RE2Flags.UNANCHORED, 2, lbState, pfState)
       if (a === null || a.length === 0) {
         break
       }
@@ -478,8 +497,16 @@ class RE2 {
     let i = 0
     let prevMatchEnd = -1
     const lbState = this.createLookbehindState()
+    const pfState = this.createPrefilterState()
     while (i < n && pos <= end) {
-      const matches = this.executeEngine(input, pos, RE2Flags.UNANCHORED, this.prog.numCap, lbState)
+      const matches = this.executeEngine(
+        input,
+        pos,
+        RE2Flags.UNANCHORED,
+        this.prog.numCap,
+        lbState,
+        pfState
+      )
       if (matches === null || matches.length === 0) {
         break
       }

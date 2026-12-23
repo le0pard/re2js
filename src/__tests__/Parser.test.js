@@ -1566,6 +1566,18 @@ describe('POSIX class names are found without searching the pattern again', () =
     expect(() => parse('[[:alpha:][:a]x:]')).toThrow('invalid character class range: `[:a]x:]`')
   })
 
+  it('looks for ":]" after the "[:", as Go does', () => {
+    // re2j rejects these: it takes "[:]" for a name
+    expect(dumpRegexp(parse('[[:]'))).toEqual(dumpRegexp(parse('[\\[:]')))
+    expect(dumpRegexp(parse('[a[:]b'))).toEqual(dumpRegexp(parse('[a\\[:]b')))
+    expect(dumpRegexp(parse('[[:alpha:][:]'))).toEqual(dumpRegexp(parse('[[:alpha:]\\[:]')))
+    expect(RE2JS.compile('^[[:]+$').test('[:[:')).toBe(true)
+    // with a ":]" further on, everything up to it is the name
+    expect(() => parse('[[:]a:]]')).toThrow('invalid character class range: `[:]a:]`')
+    expect(() => parse('[[::]]')).toThrow('invalid character class range: `[::]`')
+    expect(() => parse('[[:][[:]')).toThrow('invalid character class range: `[:][[:]`')
+  })
+
   it('answers for any position, in any order, what a search from there would', () => {
     // A fixed seed: the test is the same on every run and machine
     let seed = 20261223

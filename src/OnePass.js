@@ -467,7 +467,10 @@ export class OnePass {
       }
     }
 
-    let flag = pos === 0 ? Utils.emptyOpContext(-1, rune) : input.context(pos)
+    // The context is the input's to give: where the input ends, the text may go on
+    // (MachineInputBase.contextEnd), as it does when the input is a match whose groups are
+    // looked for (RE2.submatches).
+    let flag = input.context(pos)
     let pc = onepass.start
     let inst
 
@@ -522,8 +525,10 @@ export class OnePass {
 
       if (width === 0) break
 
-      flag = Utils.emptyOpContext(rune, rune1)
       pos += width
+      // Between two runes that were read, the context is theirs (as in Go). Where the input
+      // ends it is asked of the input.
+      flag = rune1 === -1 ? input.context(pos) : Utils.emptyOpContext(rune, rune1)
       rune = rune1
       width = width1
 

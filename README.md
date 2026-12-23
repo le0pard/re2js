@@ -707,6 +707,8 @@ RE2JS never backtracks, so a search takes time proportional to the length of the
 
 Measured with Node.js 24 on an Apple M3 Max.
 
+A compiled pattern keeps the working memory of its searches to use it again, so the memory in the table stays with it until the pattern is no longer referenced or `reset()` is called.
+
 Patterns that people write stay far from this. If patterns come from an untrusted source, check them before use; if the text does, limit its length. The numbers below are only an example.
 
 ```js
@@ -923,10 +925,11 @@ RE2JS_EXHAUSTIVE=1 yarn vitest run --project=node src/__tests__/Exec.test.js
 
 The fuzzers in `tools/fuzz` run random patterns and inputs, each against a different reference:
 
-- `engines`: every matching engine must give the same answer, including on invalid UTF-8 and UTF-16, with lookbehinds, and under tiny DFA memory budgets
+- `engines`: every matching engine must give the same answer, including on invalid UTF-8 and UTF-16, with lookbehinds, and under tiny DFA memory budgets; the groups that `Matcher` and `exec()` report must be those of one search by the Pike VM
 - `set`: `RE2Set` must report exactly the patterns that match on their own
 - `native`: lookbehinds and `translateRegExp()` must agree with the JavaScript engine's `RegExp`
 - `go`: results must agree with Go's `regexp` package; this needs the Go toolchain (without it, that fuzzer is skipped)
+- `scaling`: the time to compile a pattern and to search with it must grow in proportion to the size of the pattern and of the text. It compares times measured in the same run at four sizes, so it does not depend on the speed of the machine
 
 They run every night in CI with a new seed. A failure is shrunk to a minimal pattern and input and printed with the command that replays it:
 
