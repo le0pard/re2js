@@ -120,9 +120,12 @@ These change how much work the parser does, not its result.
 | `removeLeadingString` | copies the runes that are left | keeps them as an `Int32Array` view of the same storage |
 | `popToPseudo` | re-slices the stack | truncates it in place; a copy per `\|` or `)` was quadratic |
 | `maybeConcat` | `append` | the literal on the stack keeps a growable array |
+| `CharClass.appendFoldedRange` | appends every rune of the range and its folds, one by one | appends the range once, then the folds of the runes in it that have any, found through `Unicode.foldOrbits()` |
 | Checks after a prefix is removed, checks on a re-push, measuring a hoisted concatenation | measured again each time | see [Records of size and height](#records-of-size-and-height) |
 
-- **Guarded by:** `cost of factoring`, `groups around a regexp that is already measured` and `concatenations that grow through nested groups` in `Parser.test.js`. They count operations instead of timing them, so they do not depend on the machine. `Parsing large patterns stays linear` in `stability.test.js` measures scaling.
+Folding a range rune by rune cost its width: 125,000 steps for `(?i)[B-\x{1e942}]`, and seconds for a few KB of such ranges, although the class compiles to one instruction. The ranges come out in another order than from Go's loop, which no caller sees, because a class is cleaned before it is used; for a single rune the order is the same. `Unicode.foldOrbits()` is built on first use from what `simpleFold` answers, so it needs no generated table of its own.
+
+- **Guarded by:** `cost of factoring`, `groups around a regexp that is already measured` and `concatenations that grow through nested groups` in `Parser.test.js`; `.appendFoldedRange does not walk the range` in `CharClass.test.js` and `#foldOrbits` in `Unicode.test.js`. They count operations instead of timing them, so they do not depend on the machine. `Parsing large patterns stays linear` in `stability.test.js` measures scaling.
 
 What remains: at the maximum nesting depth an alternation that gains many alternatives per level costs about 12 seconds per megabyte of pattern. Go and RE2 do the same work per level, without the bound on depth. The limits bound the work per character, not the length of the pattern.
 

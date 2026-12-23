@@ -168,12 +168,35 @@ class CharClass {
       hi = Unicode.MAX_FOLD
     }
 
-    // Brute force.  Depend on appendRange to coalesce ranges on the fly.
-    for (let c = lo; c <= hi; c++) {
-      this.appendRange(c, c)
-
-      for (let f = Unicode.simpleFold(c); f !== c; f = Unicode.simpleFold(f)) {
-        this.appendRange(f, f)
+    // Go and re2j use brute force here: they append every rune of the range and its orbit, one
+    // by one. That costs the width of the range, up to 125,000 steps for the six characters of
+    // (?i)[B-\x{1e942}], and most of those runes fold to nothing. A class of such ranges took
+    // seconds to parse, while it compiles to one instruction that no limit of the parser ever
+    // sees.
+    //
+    // The range is appended once instead, and then the folds of the runes in it that have any,
+    // which Unicode.foldOrbits() lists in order. A fold inside the range is already there. The
+    // cost is the number of runes with a fold in the range, about 3,000 at most, whatever its
+    // width. For a single rune this appends exactly what the loop did, in the same order.
+    this.appendRange(lo, hi)
+    const { runes, start, partners } = Unicode.foldOrbits()
+    // the first rune with a fold that is not below lo
+    let i = 0
+    let end = runes.length
+    while (i < end) {
+      const mid = (i + end) >>> 1
+      if (runes[mid] < lo) {
+        i = mid + 1
+      } else {
+        end = mid
+      }
+    }
+    for (; i < runes.length && runes[i] <= hi; i++) {
+      for (let j = start[i]; j < start[i + 1]; j++) {
+        const f = partners[j]
+        if (f < lo || f > hi) {
+          this.appendRange(f, f)
+        }
       }
     }
     return this
