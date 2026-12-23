@@ -139,13 +139,15 @@ What remains: at the maximum nesting depth an alternation that gains many altern
 
 | Place | Go, re2j | RE2JS |
 | --- | --- | --- |
-| The submatches of a match (`Matcher.loadGroup`) | re2j searches again from the start of the match, unanchored; Go searches once with every capture slot | `RE2.submatches` goes over the match alone, anchored at both of its ends, as RE2 does after its DFA has located the match |
+| The submatches of a match (`Matcher.loadGroup`) | re2j searches again from the start of the match, unanchored; Go searches once with every capture slot | `RE2.submatches` goes over the match alone, anchored at its start, as RE2 does after its DFA has located the match |
 | Capture slots of the Pike VM (`Machine.js`, `Queue`) | an array per thread | one flat array per queue, `ncap` slots per thread (`Queue.threadOf`), grown as threads are queued |
 | `PrefilterTree.build` (RE2JS only) | RE2 builds from the simplified regexp and gives up after 100,000 visits | built from the regexp as parsed, before `Simplify` |
 
-**Submatches.** A search first finds where the match is, with two capture slots. The submatches are then found by going over the match with all of them. Done as an unanchored search, every position of the match starts a thread of its own, each with a full copy of the slots: `(a)` 2,000 times over 2,000 characters took 7 s (1.6 s in Go, 0.09 s in RE2). `RE2.submatches` searches with `RE2Flags.ANCHOR_SPAN`: the match begins where the search does and ends where the input does, and the input ends at the end of the match. The match that was found is the one the search prefers among all matches, so it is also the one it prefers among those that are exactly that span.
+**Submatches.** A search first finds where the match is, with two capture slots. The submatches are then found by going over the match with all of them. Done as an unanchored search, every position of the match starts a thread of its own, each with a full copy of the slots: `(a)` 2,000 times over 2,000 characters took 7 s (1.6 s in Go, 0.09 s in RE2). `RE2.submatches` searches with `RE2Flags.ANCHOR_POS`: the match begins where the search does, and the input stops at the end of the match. Of all the ways to match from there, the search took the one that leftmost-first (or leftmost-longest) matching prefers; stopping the input at its end removes none that come before it.
 
-`ANCHOR_SPAN` is internal. `ANCHOR_START` and `ANCHOR_BOTH` keep their meaning: a match at position 0.
+RE2 also asks that the match end where the input ends. That is not done here: a match that has to end there does not cut off the threads behind it, and an alternation whose first alternative matches at once (`.*(a)*|.*(a)*|...`) then carries every alternative to the end of the match, 60 times the work. Only a search that had to match all of the text (`matches()`) is repeated as it was, with `ANCHOR_BOTH`.
+
+`ANCHOR_POS` is internal. `ANCHOR_START` and `ANCHOR_BOTH` keep their meaning: a match at position 0.
 
 The input of that search stops at the end of the match, but `\b`, `$` and `(?m)$` there must still see what follows. A machine input therefore has a `contextEnd` next to its `end` (RE2: `text` and `context`). **Engines ask the input for the context (`input.context(pos)`), also at position 0;** building it from the runes they have read gives the end of the text where the input merely stops.
 
