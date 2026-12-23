@@ -42,6 +42,10 @@ class RE2Flags {
   static UNANCHORED = 0
   static ANCHOR_START = 1
   static ANCHOR_BOTH = 2
+  // The match begins at the position where the search starts. ANCHOR_START and ANCHOR_BOTH
+  // only match at position 0; this one is for a match that an earlier search has found, to
+  // get its submatches (see RE2.submatches). Internal.
+  static ANCHOR_POS = 3
 }
 
 export { RE2Flags }

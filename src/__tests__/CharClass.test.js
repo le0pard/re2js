@@ -7,6 +7,8 @@ import { UnicodeRangeTable } from '../UnicodeRangeTable.js'
 import { Utils } from '../Utils.js'
 import { codePoint } from '../__utils__/chars.js'
 import { RE2JS } from '../index.js'
+import { Parser } from '../Parser.js'
+import { dumpRegexp } from '../__utils__/parser.js'
 
 describe('.cleanClass', () => {
   const cases = [
@@ -120,8 +122,174 @@ describe('.appendFoldedRange', () => {
     ]
   ]
 
+  // The expected ranges are those of Go's tests, in the order in which Go's rune-by-rune loop
+  // appends them. That order is not kept (see the next suite) and no caller depends on it: a
+  // class is cleaned before it is used. So the ranges are compared once both are cleaned.
   it.each(cases)('lo %p, hi %p, returns %p', (lo, hi, expected) => {
-    expect(new CharClass([]).appendFoldedRange(lo, hi).toArray()).toEqual(new Int32Array(expected))
+    expect(new CharClass([]).appendFoldedRange(lo, hi).cleanClass().toArray()).toEqual(
+      new CharClass(expected).cleanClass().toArray()
+    )
+  })
+})
+
+// GHSA-9f37-r769-8qmh. Go and re2j fold a range by appending every rune of it, one by one; a
+// class such as (?i)[B-\x{1e942}] then costs 125,000 steps for six characters of pattern, and
+// a few KB of them took seconds to parse. appendFoldedRange now appends the range once and
+// then only the folds of the runes in it that have any.
+describe('.appendFoldedRange does not walk the range', () => {
+  // Go's loop (regexp/syntax appendFoldedRange), kept here as the reference
+  const bruteForce = (lo, hi) => {
+    const cc = new CharClass([])
+    if (lo <= Unicode.MIN_FOLD && hi >= Unicode.MAX_FOLD) return cc.appendRange(lo, hi)
+    if (hi < Unicode.MIN_FOLD || lo > Unicode.MAX_FOLD) return cc.appendRange(lo, hi)
+    if (lo < Unicode.MIN_FOLD) {
+      cc.appendRange(lo, Unicode.MIN_FOLD - 1)
+      lo = Unicode.MIN_FOLD
+    }
+    if (hi > Unicode.MAX_FOLD) {
+      cc.appendRange(Unicode.MAX_FOLD + 1, hi)
+      hi = Unicode.MAX_FOLD
+    }
+    for (let c = lo; c <= hi; c++) {
+      cc.appendRange(c, c)
+      for (let f = Unicode.simpleFold(c); f !== c; f = Unicode.simpleFold(f)) {
+        cc.appendRange(f, f)
+      }
+    }
+    return cc
+  }
+  const cleaned = (cc) => Array.from(cc.cleanClass().toArray())
+  const folded = (lo, hi) => new CharClass([]).appendFoldedRange(lo, hi)
+
+  // The number of appendRange calls that fn makes
+  const appendRangeCalls = (fn) => {
+    const original = CharClass.prototype.appendRange
+    let calls = 0
+    CharClass.prototype.appendRange = function (lo, hi) {
+      calls++
+      return original.call(this, lo, hi)
+    }
+    try {
+      fn()
+    } finally {
+      CharClass.prototype.appendRange = original
+    }
+    return calls
+  }
+
+  it('appends for a single rune exactly what the loop appends, in the same order', () => {
+    // what appendLiteral relies on; every rune up to past the last one that folds
+    let different = 0
+    for (let r = 0; r <= Unicode.MAX_FOLD + 0x20; r++) {
+      const want = bruteForce(r, r).toArray()
+      const have = folded(r, r).toArray()
+      if (want.length !== have.length || want.some((v, i) => v !== have[i])) different++
+    }
+    expect(different).toBe(0)
+  })
+
+  it('gives the same class as the loop at the edges of the folding interval', () => {
+    const points = [0, 0x40, 0x41, 0x42, 0x4b, 0x5a, 0x5b, 0x60, 0x61, 0x6b, 0x7a, 0x7b, 0x7f]
+    points.push(0x80, 0xb5, 0x17f, 0x1c4, 0x1c5, 0x1c6, 0x390, 0x3a9, 0x3c9, 0x212a, 0x212b)
+    points.push(0xa7ff, 0xffff, 0x10400, 0x1e900, 0x1e921, 0x1e922, 0x1e942, 0x1e943, 0x1e944)
+    points.push(0x1e9e4, Unicode.MAX_RUNE)
+    // The loop for lo-hi goes on from where the loop for lo and the hi before it stopped, so
+    // one walk over the folding interval serves every hi (the points are in ascending order)
+    for (const lo of points) {
+      const walk = new CharClass([])
+      let next = Math.max(lo, Unicode.MIN_FOLD)
+      for (const hi of points) {
+        if (lo > hi) continue
+        for (; next <= Math.min(hi, Unicode.MAX_FOLD); next++) {
+          walk.appendRange(next, next)
+          for (let f = Unicode.simpleFold(next); f !== next; f = Unicode.simpleFold(f)) {
+            walk.appendRange(f, f)
+          }
+        }
+        // the parts of lo-hi outside the folding interval are appended as they are
+        const want = new CharClass(cleaned(walk))
+        if (lo < Unicode.MIN_FOLD) want.appendRange(lo, Math.min(hi, Unicode.MIN_FOLD - 1))
+        if (hi > Unicode.MAX_FOLD) want.appendRange(Math.max(lo, Unicode.MAX_FOLD + 1), hi)
+        expect(cleaned(folded(lo, hi)), `${lo.toString(16)}-${hi.toString(16)}`).toEqual(
+          cleaned(want)
+        )
+      }
+    }
+  })
+
+  it('gives the same class as the loop for random ranges', () => {
+    // A fixed seed: the test is the same on every run and machine
+    let seed = 20261223
+    const random = () => {
+      seed = (seed + 0x6d2b79f5) >>> 0
+      let t = seed
+      t = Math.imul(t ^ (t >>> 15), t | 1)
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+    // [number of ranges, largest width]: the loop is slow on wide ranges, so few of those
+    for (const [count, width] of [
+      [3000, 40],
+      [400, 3000],
+      [40, 0x1f000]
+    ]) {
+      for (let i = 0; i < count; i++) {
+        const lo = Math.floor(random() * 0x1f000)
+        const hi = Math.min(lo + Math.floor(random() * width), Unicode.MAX_RUNE)
+        expect(cleaned(folded(lo, hi)), `${lo.toString(16)}-${hi.toString(16)}`).toEqual(
+          cleaned(bruteForce(lo, hi))
+        )
+      }
+    }
+  })
+
+  it('costs the runes of the range that have a fold, not its width', () => {
+    const { runes, partners } = Unicode.foldOrbits()
+    // 125,000 runes wide, all but A and U+1E943 of the folding interval
+    const wide = appendRangeCalls(() => folded(0x42, 0x1e942))
+    expect(wide).toBeLessThanOrEqual(1 + partners.length)
+    // almost every fold lies inside the range; only A and U+1E943 are appended
+    expect(wide).toBe(3)
+
+    // no rune of these ranges folds: one call each, whatever the width
+    expect(appendRangeCalls(() => folded(0x3400, 0x9fff))).toBe(1)
+    expect(appendRangeCalls(() => folded(0x20000, 0x2ffff))).toBe(1)
+
+    // the capitals only: every fold lies outside the range
+    expect(appendRangeCalls(() => folded(0x41, 0x5a))).toBe(1 + 26 + 2) // a-z, Kelvin, long s
+    expect(runes.length).toBeLessThan(4000)
+  })
+
+  it('parses the reported patterns in a number of steps that follows their length', () => {
+    const hi = String.fromCodePoint(0x1e942)
+    const one = appendRangeCalls(() => RE2JS.compile(`(?i)[B-${hi}]`))
+    const many = appendRangeCalls(() => RE2JS.compile(`(?i)[${`B-${hi}`.repeat(2500)}]`))
+    // the loop made 125,000 calls per range
+    expect(one).toBeLessThan(50)
+    expect(many).toBeLessThanOrEqual(2500 * one)
+
+    const separate = appendRangeCalls(() => RE2JS.compile(`(?i)${`[B-${hi}]`.repeat(2500)}`))
+    expect(separate).toBeLessThanOrEqual(2500 * one)
+  })
+
+  it('still builds the class the reported patterns mean', () => {
+    const hi = String.fromCodePoint(0x1e942)
+    for (const pattern of [`(?i)[B-${hi}]`, `(?i)[${`B-${hi}`.repeat(300)}]`]) {
+      const re = RE2JS.compile(pattern)
+      // A and U+1E943 are the folds of a and U+1E921, so the class is the whole interval
+      expect(re.programSize()).toBe(3)
+      for (const text of ['A', 'a', 'B', 'z', 'é', 'K', hi, String.fromCodePoint(0x1e943)]) {
+        expect(re.matches(text), text).toBe(true)
+      }
+      for (const text of ['@', '0', ' ', String.fromCodePoint(0x1e944), '']) {
+        expect(re.matches(text), text).toBe(false)
+      }
+    }
+    // a negated class and the flag instead of (?i)
+    expect(RE2JS.compile(`(?i)[^B-${hi}]`).matches('a')).toBe(false)
+    expect(RE2JS.compile(`(?i)[^B-${hi}]`).matches('@')).toBe(true)
+    expect(RE2JS.compile(`[b-${hi}]`, RE2JS.CASE_INSENSITIVE).matches('B')).toBe(true)
+    expect(RE2JS.compile(`[b-${hi}]`).matches('B')).toBe(false)
   })
 })
 
@@ -175,9 +343,10 @@ describe('.appendFoldedClass', () => {
     ]
   ]
 
+  // As above: Go's expected ranges, compared once both sides are cleaned
   it.each(cases)('input %p, append %p, returns %p', (input, append, expected) => {
-    expect(new CharClass(input).appendFoldedClass(append).toArray()).toEqual(
-      new Int32Array(expected)
+    expect(new CharClass(input).appendFoldedClass(append).cleanClass().toArray()).toEqual(
+      new CharClass(Array.from(expected)).cleanClass().toArray()
     )
   })
 })
@@ -329,5 +498,122 @@ describe('CharClass.sortRanges and cleanClass on large or adversarial input', ()
     expect(grown).toBe(backing)
     expect(grown).toEqual([1, 2, 5, 6])
     expect(Array.from(new CharClass(grown).appendRange(9, 9).toArray())).toEqual([1, 2, 5, 6, 9, 9])
+  })
+})
+
+// A class is built as a list that is sorted and merged by cleanClass(). Cleaned only once, at
+// the end, the list of [\pL\pL\pL...] held every range of \pL once per mention: 2.9 GB for a
+// pattern of 180 KB, and an "Invalid array length" RangeError at twice that, for a class that
+// compiles to a single instruction. The list is now cleaned whenever it has doubled.
+describe('a class is cleaned while it grows', () => {
+  const LETTERS = Parser.parse('\\pL', RE2Flags.PERL).runes // 684 ranges
+  const MIN = CharClass.MIN_CLEAN_LENGTH
+
+  // Runs fn and returns the longest a class list got, and how often a list was cleaned
+  const watch = (fn) => {
+    const { appendRange, cleanClass } = CharClass.prototype
+    const seen = { longest: 0, cleaned: 0 }
+    CharClass.prototype.appendRange = function (lo, hi) {
+      appendRange.call(this, lo, hi)
+      if (this.len > seen.longest) seen.longest = this.len
+      return this
+    }
+    CharClass.prototype.cleanClass = function () {
+      seen.cleaned++
+      return cleanClass.call(this)
+    }
+    try {
+      fn()
+    } finally {
+      Object.assign(CharClass.prototype, { appendRange, cleanClass })
+    }
+    return seen
+  }
+
+  it('starts at 4096 entries, more than a single item of a class appends', () => {
+    expect(MIN).toBe(4096)
+    expect(LETTERS).toHaveLength(1368)
+    // a class of ordinary size is cleaned once, when it is complete
+    const seen = watch(() => Parser.parse('(?i)[\\p{Lu}\\d_a-z-]', RE2Flags.PERL))
+    expect(seen.longest).toBeLessThan(MIN)
+  })
+
+  it('holds at most twice the ranges of its set, however often they are appended', () => {
+    const cc = new CharClass([])
+    const seen = watch(() => {
+      for (let i = 0; i < 3000; i++) cc.appendClass(LETTERS)
+    })
+    expect(seen.longest).toBeLessThanOrEqual(Math.max(MIN, 2 * LETTERS.length))
+    expect(cc.cleanClass().toArray()).toEqual(LETTERS)
+  })
+
+  it('cleans a class of distinct ranges a logarithmic number of times', () => {
+    // 200,000 ranges that never merge: the list doubles from 4096 to 400,000 entries
+    for (const order of ['ascending', 'descending']) {
+      const cc = new CharClass([])
+      const seen = watch(() => {
+        for (let i = 0; i < 200000; i++) {
+          const c = 2 * (order === 'ascending' ? i : 199999 - i)
+          cc.appendRange(c, c)
+        }
+      })
+      expect(seen.cleaned, order).toBeLessThanOrEqual(8)
+      expect(cc.cleanClass().toArray(), order).toHaveLength(400000)
+    }
+  })
+
+  it('does not clean on every append when cleaning frees little', () => {
+    // 1500 ranges that stay, then the first one again 50,000 times: each cleaning brings the
+    // list back to 3000 entries, and the next one is due at 6000, not at the next append
+    const cc = new CharClass([])
+    for (let i = 0; i < 1500; i++) cc.appendRange(4 * i, 4 * i)
+    const seen = watch(() => {
+      for (let i = 0; i < 50000; i++) cc.appendRange(0, 0)
+    })
+    expect(seen.longest).toBeLessThanOrEqual(6000)
+    expect(seen.cleaned).toBeLessThanOrEqual(50000 / 1000)
+    expect(cc.cleanClass().toArray()).toHaveLength(3000)
+  })
+
+  it('goes on where it was over an array that toGrowableArray() handed out', () => {
+    // what Parser.mergeCharClass does for every alternative: a new builder over the same array
+    let runes = new CharClass([]).appendClass(LETTERS).toGrowableArray()
+    let longest = 0
+    for (let i = 0; i < 3000; i++) {
+      runes = new CharClass(runes).appendClass(LETTERS).toGrowableArray()
+      if (runes.length > longest) longest = runes.length
+    }
+    expect(longest).toBeLessThanOrEqual(Math.max(MIN, 2 * LETTERS.length))
+    expect(new CharClass(runes).cleanClass().toArray()).toEqual(LETTERS)
+  })
+
+  it.each([
+    ['[\\pL\\pL...]', '[\\pL]', (n) => `[${'\\pL'.repeat(n)}]`],
+    ['(?i)[\\pL\\pL...]', '(?i)[\\pL]', (n) => `(?i)[${'\\pL'.repeat(n)}]`],
+    ['[^\\pL\\pL...]', '[^\\pL]', (n) => `[^${'\\pL'.repeat(n)}]`],
+    ['[\\PL\\PL...]', '[\\PL]', (n) => `[${'\\PL'.repeat(n)}]`],
+    ['[\\pL\\pN\\pL\\pN...]', '[\\pL\\pN]', (n) => `[${'\\pL\\pN'.repeat(n / 2)}]`],
+    ['\\pL|\\pL|...', '\\pL', (n) => Array.from({ length: n }, () => '\\pL').join('|')],
+    // after the common x is factored out, the classes that are left are merged one by one
+    [
+      'x\\pL|x\\pN|x\\pL|x\\pN|...',
+      'x[\\pL\\pN]',
+      (n) => `${'x\\pL|x\\pN|'.repeat(n / 2 - 1)}x\\pL|x\\pN`
+    ],
+    ['(?i)\\p{Lu}|\\p{Lu}|...', '(?i)\\p{Lu}', (n) => `(?i)${'\\p{Lu}|'.repeat(n - 1)}\\p{Lu}`]
+  ])('parses %s within a bounded list, into the class of %s', (_name, once, repeated) => {
+    let re = null
+    const seen = watch(() => {
+      re = Parser.parse(repeated(3000), RE2Flags.PERL)
+    })
+    expect(seen.longest).toBeLessThanOrEqual(MIN)
+    expect(dumpRegexp(re)).toEqual(dumpRegexp(Parser.parse(once, RE2Flags.PERL)))
+  })
+
+  it('compiles a class of 5,000 Unicode tables and matches with it', () => {
+    const re = RE2JS.compile(`^[${'\\pL'.repeat(5000)}]+$`)
+    expect(re.programSize()).toBe(RE2JS.compile('^[\\pL]+$').programSize())
+    expect(re.matches('héllo')).toBe(true)
+    expect(re.matches('hello1')).toBe(false)
   })
 })

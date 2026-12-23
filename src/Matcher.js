@@ -45,6 +45,8 @@ class Matcher {
    * @returns {string} the quoted string
    */
   static quoteReplacement(str, javaMode = false) {
+    Utils.checkString(str, 'The text to quote')
+    str = Utils.toText(str)
     if (javaMode) {
       // Java mode escape '\' and '$' with a backslash
       if (str.indexOf('\\') < 0 && str.indexOf('$') < 0) {
@@ -108,6 +110,10 @@ class Matcher {
     // that find()/group() loops stay linear. null when the pattern has no lookbehinds.
     /** @type {import('./Machine.js').LookbehindState|null} */
     this.lookbehindState = null
+    // What the prefilter has found in the current input, carried in the same way. null when
+    // the pattern has no prefilter.
+    /** @type {import('./Prefilter.js').PrefilterState|null} */
+    this.prefilterState = null
 
     if (input instanceof MatcherInputBase) {
       this.resetMatcherInput(input)
@@ -132,6 +138,22 @@ class Matcher {
    * @returns {Matcher} the {@code Matcher} itself, for chained method calls
    */
   reset() {
+    // Also what the prefilter has found in the input: a caller that has changed a byte array
+    // in place and resets the Matcher gets a search of what is there now. A find(start) keeps
+    // it (see rewind), or a loop of them would look through the input afresh every time.
+    if (this.prefilterState !== null) {
+      this.prefilterState.reset()
+    }
+    return this.rewind()
+  }
+
+  /**
+   * Rewinds the input and discards the match information, as reset() does, but keeps what is
+   * known about the input.
+   * @returns {Matcher}
+   * @private
+   */
+  rewind() {
     // The input length in UTF16 codes.
     /** @type {number} */
     this.matcherInputLength = this.matcherInput.length()
@@ -143,8 +165,8 @@ class Matcher {
     // Have we found the submatches (groups) of the current match?
     // group[0], group[1] are set regardless.
     this.hasGroups = false
-    // The anchor flag to use when repeating the match to find subgroups.
-    this.anchorFlag = 0
+    // How the search that found the current match was anchored.
+    this.anchorFlag = RE2Flags.UNANCHORED
     return this
   }
 
@@ -173,7 +195,12 @@ class Matcher {
     } else {
       this.lookbehindState = this.patternInput.re2().createLookbehindState()
     }
-    this.reset()
+    // So is what the prefilter has found (kept from the second search of an input on, see
+    // genMatch).
+    if (this.prefilterState !== null) {
+      this.prefilterState.reset()
+    }
+    this.rewind()
     return this
   }
 
@@ -184,7 +211,9 @@ class Matcher {
    * @returns {number}
    */
   start(group = 0) {
-    if (typeof group === 'string') {
+    if (Utils.isString(group)) {
+      // the string inside a String object, whatever its toString() says
+      group = Utils.toText(group)
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -203,7 +232,9 @@ class Matcher {
    * @returns {number}
    */
   end(group = 0) {
-    if (typeof group === 'string') {
+    if (Utils.isString(group)) {
+      // the string inside a String object, whatever its toString() says
+      group = Utils.toText(group)
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -235,7 +266,9 @@ class Matcher {
    * @returns {string|null}
    */
   group(group = 0) {
-    if (typeof group === 'string') {
+    if (Utils.isString(group)) {
+      // the string inside a String object, whatever its toString() says
+      group = Utils.toText(group)
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -285,7 +318,7 @@ class Matcher {
   loadGroup(group) {
     // Java's int parameter rules out fractions and NaN, which would index the wrong slot here.
     if (!Number.isInteger(group) || group < 0 || group > this.patternGroupCount) {
-      throw new RE2JSGroupException(`Group index out of bounds: ${group}`)
+      throw new RE2JSGroupException(`Group index out of bounds: ${Utils.describe(group)}`)
     }
 
     if (!this.hasMatch) {
@@ -296,24 +329,23 @@ class Matcher {
       return
     }
 
-    const end = this.matcherInputLength
-
-    const res = this.patternInput
+    // The match is known: only its own text is gone over again (see RE2.submatches).
+    const groups = this.patternInput
       .re2()
-      .matchMachineInput(
+      .submatches(
         this.matcherInput,
         this.groups[0],
-        end,
+        this.groups[1],
+        this.matcherInputLength,
         this.anchorFlag,
         1 + this.patternGroupCount,
         this.lookbehindState
       )
 
-    const ok = res[0]
-    if (!ok) {
+    if (groups === null) {
       throw new RE2JSGroupException('inconsistency in matching group data')
     }
-    this.groups = res[1]
+    this.groups = groups
     this.hasGroups = true
   }
 
@@ -349,9 +381,9 @@ class Matcher {
     if (start !== null) {
       // Java's int parameter rules out fractions, NaN and strings, which would corrupt positions.
       if (!Number.isInteger(start) || start < 0 || start > this.matcherInputLength) {
-        throw new RE2JSGroupException(`start index out of bounds: ${start}`)
+        throw new RE2JSGroupException(`start index out of bounds: ${Utils.describe(start)}`)
       }
-      this.reset()
+      this.rewind()
       return this.genMatch(start, 0)
     }
     // no start
@@ -385,6 +417,12 @@ class Matcher {
    * @private
    */
   genMatch(startByte, anchor) {
+    // A search from the start of the input asks the prefilter without a memory (RE2.
+    // executeEngine), and most Matchers search once. The memory is made for the first search
+    // that begins later: the second of a loop, or a find(start).
+    if (startByte > 0 && this.prefilterState === null) {
+      this.prefilterState = this.patternInput.re2().createPrefilterState()
+    }
     const res = this.patternInput
       .re2()
       .matchMachineInput(
@@ -393,7 +431,8 @@ class Matcher {
         this.matcherInputLength,
         anchor,
         1,
-        this.lookbehindState
+        this.lookbehindState,
+        this.prefilterState
       )
 
     const ok = res[0]
@@ -447,6 +486,11 @@ class Matcher {
    * @private
    */
   appendReplacement(replacement, javaMode = false) {
+    // replace() has checked the replacement already, once for all the matches
+    if (typeof replacement !== 'string') {
+      Utils.checkString(replacement, 'The replacement')
+      replacement = Utils.toText(replacement)
+    }
     let res = ''
     const s = this.start()
     const e = this.end()
@@ -570,6 +614,7 @@ class Matcher {
     const groupCount = this.patternGroupCount
     let res = ''
     let i = 0
+    let noMoreGt = false // no ">" from i on, for "$<name>"
     while (i < replacement.length) {
       const dollar = replacement.indexOf('$', i)
       if (dollar < 0) {
@@ -609,8 +654,11 @@ class Matcher {
         }
         i += 1 + digits
       } else if (c === Codepoint.CODES['<'] && this.hasNamedGroups) {
-        const gt = replacement.indexOf('>', i + 2)
+        // A ">" that is not found from here is not found from further on either: without
+        // this, a replacement of many "$<" and no ">" was searched to its end at every one
+        const gt = noMoreGt ? -1 : replacement.indexOf('>', i + 2)
         if (gt < 0) {
+          noMoreGt = true
           res += '$<'
           i += 2
         } else {
@@ -675,11 +723,14 @@ class Matcher {
    * @private
    */
   replace(replacement, all = true, javaMode = false) {
+    Utils.checkReplacement(replacement)
     let res = ''
 
     this.reset()
 
     const isFunc = typeof replacement === 'function'
+    // a String object is read as the string it holds
+    const template = isFunc ? '' : Utils.toText(replacement)
 
     let originalInput = null
 
@@ -688,16 +739,17 @@ class Matcher {
       if (this.groupCount() >= Matcher.MAX_REPLACER_ARGS) {
         throw new RE2JSGroupException('Too many capture groups to safely invoke replacer function')
       }
-      // Resolve the original input reference exactly once outside the hot loop
+      // Resolve the original input reference exactly once outside the hot loop: the string, or
+      // the byte array as it was given (a plain array of numbers is searched in a copy)
       originalInput = this.matcherInput.isUTF8Encoding()
-        ? this.matcherInput.asBytes()
+        ? this.matcherInput.asGiven()
         : this.matcherInput.asCharSequence()
     }
 
     while (this.find()) {
       res += isFunc
         ? this.appendReplacementFunc(replacement, originalInput)
-        : this.appendReplacement(replacement, javaMode)
+        : this.appendReplacement(template, javaMode)
 
       if (!all) {
         break

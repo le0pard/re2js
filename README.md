@@ -83,6 +83,14 @@ const p2 = re(RE2JS.CASE_INSENSITIVE | RE2JS.MULTILINE)`^foo\d+`
 console.log(p2.test('FOO42')) // true
 ```
 
+A value interpolated with `${...}` becomes part of the pattern as it is, like text pasted into the source: `.` in it matches any character, and `|` splits the pattern. To match a value literally, quote it first:
+
+```js
+const name = 'a.b|c'
+re`^${name}$`.test('axb') // true: the value is read as a pattern
+re`^${RE2JS.quote(name)}$`.test('axb') // false: only 'a.b|c' matches
+```
+
 #### Supported flags:
 
 The `compile()` function and the `re()` template tag support the following flags:
@@ -687,6 +695,51 @@ try {
 }
 ```
 
+### Input
+
+The text to search is a string, or UTF-8 bytes: a `Uint8Array` (a Node.js `Buffer` is one) or a plain array of numbers. A plain array is copied into bytes once, each number as a `Uint8Array` would hold it (modulo 256, so the signed byte `-61` is `0xC3`); a `Uint8Array` is read in place and must not change while a `Matcher` or a `matchAll()` loop is using it (after a change, `reset()` makes a `Matcher` read it afresh). Positions in bytes are 32-bit integers, so at most 2,147,483,647 bytes can be searched; a longer input throws a `RangeError`.
+
+An argument of the wrong kind throws a `TypeError` that names it (a pattern, an input, a replacement or a text to quote that is not a string, a `split()` limit that is not an integer), and flags that are not a combination of the flags throw `RE2JSFlagsException`.
+
+### Cost of matching
+
+RE2JS never backtracks, so a search takes time proportional to the length of the text. The factor in front is the pattern's, and three things make it large. They are the same in Go's `regexp` and in RE2.
+
+- **The size of the program.** A search can take up to (text length × `programSize()`) steps, and a short pattern can be a large program: a counted repetition is written out as copies.
+- **The number of groups.** Finding the groups of a match (`exec()`, `matchAll()`, `group()`, a replacement that uses `$1`) keeps a copy of every group's position for each path still being followed. That takes time and memory up to (paths × groups), on top of the above. `test()`, `matches()` and `RE2Set` do not find groups and do not pay for them.
+- **Loops over all matches.** `matchAll()`, `replaceAll()` and `split()` search again after every match. Each search is linear, but one that reads far ahead before settling for a short match reads the same text again the next time, so the loop as a whole can be quadratic.
+
+| Pattern | Text | Call | Cost |
+| --- | --- | --- | --- |
+| `[ab]*a[ab]{9}c` (program of 15) | 100,000 characters | `test()` | 1 ms |
+| `[ab]*a[ab]{900}c` (16 bytes, program of 906) | 100,000 characters | `test()` | 0.9 s |
+| `(a)\|(a)\|...\|b` with 4,000 groups (16 KB) | 3 characters | `exec()` | 21 ms, 340 MB |
+| the same with 16,000 groups (64 KB) | 3 characters | `exec()` | 0.3 s, 4.2 GB |
+| the same with 16,000 groups (64 KB) | 3 characters | `test()` | 22 ms |
+| `a*b\|a` | 10,000 times `a` | `matchAll()` | 1.1 s |
+| `a*b\|a` | 20,000 times `a` | `matchAll()` | 4.6 s |
+
+Measured with Node.js 24 on an Apple M3 Max.
+
+A compiled pattern keeps the working memory of its searches to use it again, so the memory in the table stays with it until the pattern is no longer referenced or `reset()` is called.
+
+Patterns that people write stay far from this. If patterns come from an untrusted source, check them before use; if the text does, limit its length. The numbers below are only an example.
+
+```js
+import { RE2JS } from 're2js'
+
+const compileUntrusted = (pattern) => {
+  if (pattern.length > 1000) {
+    throw new Error('pattern too long')
+  }
+  const re = RE2JS.compile(pattern)
+  if (re.programSize() > 2000 || re.groupCount() > 50) {
+    throw new Error('pattern too complex')
+  }
+  return re
+}
+```
+
 ### Translating Regular Expressions
 
 RE2 and JavaScript write some things differently, and each has features the other lacks. The `translateRegExp()` method rewrites the parts of a JavaScript regular expression (a source string or a native `RegExp` object) that RE2 writes in another way. It does not turn any JavaScript regular expression into an RE2 one: what RE2 cannot do is still rejected, and a few constructs still behave as they do in RE2 (both are listed below).
@@ -774,17 +827,17 @@ Here is a [benchmark running 30,000 short strings](src/__tests__/re2.bench.js) t
 
 | Benchmark Scenario      | Pattern Example            | Result                      | RE2JS (Pure JS) | RE2-Node (C++) |
 | :---------------------- | :------------------------- | :-------------------------- | --------------: | -------------: |
-| **Simple Literal**      | `/damage/`                 | `re2js` is **14.4x** faster |         0.77 ms |       11.07 ms |
-| **ReDoS Attempt**       | `/(a+)+!/`                 | `re2js` is **12.6x** faster |         1.13 ms |       14.23 ms |
-| **Deep State Machine**  | `/([0-9]+(/[0-9]+)+)/`     | `re2js` is **5.9x** faster  |         2.39 ms |       14.06 ms |
-| **Greedy Wildcard**     | `/enters.*battlefield/`    | `re2js` is **4.1x** faster  |         2.91 ms |       11.83 ms |
-| **Lazy Wildcard**       | `/enters.*?battlefield/`   | `re2js` is **4.1x** faster  |         2.91 ms |       11.82 ms |
-| **Word Boundaries**     | `/\b(Flying\|First...)\b/` | `re2js` is **2.5x** faster  |         5.59 ms |       13.81 ms |
-| **Massive Alternation** | `/White\|Blue\|Black.../`  | `re2js` is **2.4x** faster  |         5.57 ms |       13.18 ms |
-| **Bounded Repetition**  | `/[A-Z][a-z]{5,15}/`       | `re2js` is **2.2x** faster  |         5.61 ms |       12.17 ms |
-| **Case Insensitive**    | `/(?i)swamp/`              | `re2js` is **1.4x** faster  |        10.36 ms |       14.21 ms |
+| **Simple Literal**      | `/damage/`                 | `re2js` is **16.0x** faster |         0.66 ms |       10.61 ms |
+| **ReDoS Attempt**       | `/(a+)+!/`                 | `re2js` is **13.4x** faster |         1.03 ms |       13.77 ms |
+| **Deep State Machine**  | `/([0-9]+(/[0-9]+)+)/`     | `re2js` is **5.7x** faster  |         2.38 ms |       13.67 ms |
+| **Lazy Wildcard**       | `/enters.*?battlefield/`   | `re2js` is **4.0x** faster  |         2.82 ms |       11.24 ms |
+| **Greedy Wildcard**     | `/enters.*battlefield/`    | `re2js` is **3.9x** faster  |         2.87 ms |       11.16 ms |
+| **Word Boundaries**     | `/\b(Flying\|First...)\b/` | `re2js` is **2.4x** faster  |         5.53 ms |       13.31 ms |
+| **Massive Alternation** | `/White\|Blue\|Black.../`  | `re2js` is **2.2x** faster  |         5.83 ms |       12.54 ms |
+| **Bounded Repetition**  | `/[A-Z][a-z]{5,15}/`       | `re2js` is **2.1x** faster  |         5.58 ms |       11.82 ms |
+| **Case Insensitive**    | `/(?i)swamp/`              | `re2js` is **1.3x** faster  |        10.83 ms |       13.74 ms |
 
-Measured on an Apple M3 Max with macOS 27.3, Node.js 24.14.0, `re2js` 2.12.0 and `re2` 1.27.2 (December 2026). Times are the mean of one pass over the 30,000 strings (each benchmark measures for 2 seconds after a 1 second warm-up); each figure is the median of four runs, which agreed within about 2%. The benchmark also checks that both libraries find the same matches.
+Measured on an Apple M3 Max with macOS 27.3.1, Node.js 24.14.0, `re2js` 2.13.0 and `re2` 1.27.2 (December 2026). Times are the mean of one pass over the 30,000 strings (each benchmark measures for 2 seconds after a 1 second warm-up); each figure is the median of four runs, which agreed within about 7%. The benchmark also checks that both libraries find the same matches.
 
 **Takeaways:**
 
@@ -886,10 +939,11 @@ RE2JS_EXHAUSTIVE=1 yarn vitest run --project=node src/__tests__/Exec.test.js
 
 The fuzzers in `tools/fuzz` run random patterns and inputs, each against a different reference:
 
-- `engines`: every matching engine must give the same answer, including on invalid UTF-8 and UTF-16, with lookbehinds, and under tiny DFA memory budgets
+- `engines`: every matching engine must give the same answer, including on invalid UTF-8 and UTF-16, with lookbehinds, and under tiny DFA memory budgets; the groups that `Matcher` and `exec()` report must be those of one search by the Pike VM
 - `set`: `RE2Set` must report exactly the patterns that match on their own
 - `native`: lookbehinds and `translateRegExp()` must agree with the JavaScript engine's `RegExp`
 - `go`: results must agree with Go's `regexp` package; this needs the Go toolchain (without it, that fuzzer is skipped)
+- `scaling`: the time to compile a pattern and to search with it must grow in proportion to the size of the pattern and of the text. It compares times measured in the same run at four sizes, so it does not depend on the speed of the machine
 
 They run every night in CI with a new seed. A failure is shrunk to a minimal pattern and input and printed with the command that replays it:
 

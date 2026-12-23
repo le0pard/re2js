@@ -883,3 +883,197 @@ describe('index arguments must be integers', () => {
     expect(m.group(2)).toBe('b')
   })
 })
+
+// The submatches are looked for in the text of the match alone (RE2.submatches), but what
+// comes after the match still decides \b, $ and (?m)$ at its end.
+describe('groups of a match that is followed by more text', () => {
+  const groups = (pattern, input, flags = 0) => {
+    const m = RE2JS.compile(pattern, flags).matcher(input)
+    if (!m.find()) return null
+    const out = []
+    for (let i = 0; i <= m.groupCount(); i++)
+      out.push(m.start(i) < 0 ? null : [m.start(i), m.end(i)])
+    return out
+  }
+  const bytes = (s) => new TextEncoder().encode(s)
+  // An alternative that never matches here and makes the program too large for the
+  // backtracker, so that the NFA does the work
+  const viaNfa = (pattern) => `${pattern}|q{600}`
+
+  it.each([
+    // $ is not at the end of the match unless the text ends there
+    ['(a)$|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    ['(a)$|(a)', 'a', [[0, 1], [0, 1], null]],
+    ['(a)\\z|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    // \b and \B look at the character after the match
+    ['(a)\\b|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    ['(a)\\b|(a)', 'a b', [[0, 1], [0, 1], null]],
+    ['(a)\\b|(a)', 'a\u00e9', [[0, 1], [0, 1], null]],
+    ['(a)\\b|(a)', 'a\u{1F600}', [[0, 1], [0, 1], null]],
+    ['(a)\\B|(a)', 'ab', [[0, 1], [0, 1], null]],
+    ['(a)\\B|(a)', 'a b', [[0, 1], null, [0, 1]]],
+    // (?m)$ is before a newline
+    ['(?m)(a)$|(a)', 'a\nb', [[0, 1], [0, 1], null]],
+    ['(?m)(a)$|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    // an empty match at the start of the text
+    ['()\\b|(a)', 'ab', [[0, 0], [0, 0], null]],
+    ['()\\B|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    ['()$|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    // and one at its end
+    [
+      'x()$',
+      'ax',
+      [
+        [1, 2],
+        [2, 2]
+      ]
+    ],
+    // one-pass programs: a sequence anchored at the start needs no $ to be one
+    [
+      '^(foo\\B)',
+      'foobar',
+      [
+        [0, 3],
+        [0, 3]
+      ]
+    ],
+    [
+      '^(foo\\b)',
+      'foo bar',
+      [
+        [0, 3],
+        [0, 3]
+      ]
+    ],
+    [
+      '^(-\\b)',
+      '-a',
+      [
+        [0, 1],
+        [0, 1]
+      ]
+    ],
+    [
+      '^(\\b)',
+      'word',
+      [
+        [0, 0],
+        [0, 0]
+      ]
+    ],
+    [
+      '\\A(\\d\\d)(\\B)',
+      '2026-12',
+      [
+        [0, 2],
+        [0, 2],
+        [2, 2]
+      ]
+    ],
+    [
+      '(?m)^(a)($)',
+      'a\nb',
+      [
+        [0, 1],
+        [0, 1],
+        [1, 1]
+      ]
+    ],
+    [
+      '^(a)(\\b)',
+      'a\u{1F600}',
+      [
+        [0, 1],
+        [0, 1],
+        [1, 1]
+      ]
+    ]
+  ])('%s on %j', (pattern, text, expected) => {
+    for (const input of [text, bytes(text)]) {
+      expect(groups(pattern, input)).toEqual(expected)
+      expect(groups(viaNfa(pattern), input)).toEqual(expected)
+    }
+  })
+
+  it('asks the input for the context in the one-pass engine too', () => {
+    // These run in one pass, which reads the context off the runes around a position; at
+    // the end of the match that is the end of the input, not of the text
+    for (const pattern of ['^(foo\\B)', '^(-\\b)', '^(\\b)', '\\A(\\d\\d)(\\B)']) {
+      expect(RE2JS.compile(pattern).re2().onepass, pattern).not.toBe(null)
+    }
+    const m = RE2JS.compile('^(foo\\B)').matcher('foobar')
+    expect(m.lookingAt()).toBe(true)
+    expect(m.group(1)).toBe('foo')
+    expect(RE2JS.compile('^(foo\\B)').matcher('foobar').replaceAll('<$1>')).toBe('<foo>bar')
+    expect(Array.from(RE2JS.compile('^(\\w+\\b)').matchAll('word next'), (x) => x[1])).toEqual([
+      'word'
+    ])
+  })
+
+  it('takes the alternative that ends where the match does', () => {
+    // matches() found (ab); (a) also matches at the start, but not all of the text
+    const whole = RE2JS.compile('(a)|(ab)').matcher('ab')
+    expect(whole.matches()).toBe(true)
+    expect([whole.group(1), whole.group(2)]).toEqual([null, 'ab'])
+    const prefix = RE2JS.compile('(a)|(ab)').matcher('ab')
+    expect(prefix.lookingAt()).toBe(true)
+    expect([prefix.group(1), prefix.group(2)]).toEqual(['a', null])
+    // the longest match, and its first way of matching
+    const longest = RE2JS.compile('(a|ab)(c|bcd)?', RE2JS.LONGEST_MATCH).matcher('abcd')
+    expect(longest.find()).toBe(true)
+    expect([longest.group(0), longest.group(1), longest.group(2)]).toEqual(['abcd', 'a', 'bcd'])
+  })
+
+  it('finds the groups of a match that starts later, with lookbehinds too', () => {
+    expect(groups('(b)|(ab)', 'aab')).toEqual([[1, 3], null, [1, 3]])
+    expect(groups(viaNfa('(b)|(ab)'), 'aab')).toEqual([[1, 3], null, [1, 3]])
+    const re = RE2JS.compile('(?<=a)(b)|(?<!a)(c)', RE2JS.LOOKBEHINDS)
+    expect(Array.from(re.matchAll('abcacb c'), (m) => [m.index, m[1], m[2]])).toEqual([
+      [1, 'b', undefined],
+      [2, undefined, 'c'],
+      [7, undefined, 'c']
+    ])
+  })
+})
+
+// "$<" without a ">" after it is two characters. Looking for the ">" from every "$<" to the
+// end of the replacement took the square of its length, for every match.
+describe('a replacement of many "$<" is read once', () => {
+  it('looks for ">" once when there is none', () => {
+    const matcher = RE2JS.compile('(?P<n>a)').matcher('a-a')
+    const original = String.prototype.indexOf
+    let searches = 0
+    String.prototype.indexOf = function (needle, from) {
+      if (needle === '>') searches++
+      return original.call(this, needle, from)
+    }
+    let result
+    try {
+      result = matcher.replaceAll('$<'.repeat(5000))
+    } finally {
+      String.prototype.indexOf = original
+    }
+    expect(result).toBe(`${'$<'.repeat(5000)}-${'$<'.repeat(5000)}`)
+    expect(searches).toBe(2) // once for each of the two matches
+  })
+
+  it('still reads names as String.prototype.replace does', () => {
+    const re = RE2JS.compile('(?P<n>a)(?P<m>b)?')
+    const native = /(?<n>a)(?<m>b)?/g
+    for (const text of ['ab', 'a', 'xab-a']) {
+      for (const template of [
+        '$<n>$<$<m>$<x$<',
+        '[$<m>|$<n>|$<nope>|$<]',
+        '$<$<$<n>',
+        '$<n$<n>>',
+        '$<',
+        '$<>',
+        '$<n>$<'
+      ]) {
+        expect(re.matcher(text).replaceAll(template), `${template} on ${text}`).toBe(
+          text.replace(native, template)
+        )
+      }
+    }
+  })
+})

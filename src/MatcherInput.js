@@ -21,6 +21,11 @@ class MatcherInputBase {
     throw Error('not implemented')
   }
 
+  /** @returns {string|Uint8Array|number[]|null} the input as it was given */
+  asGiven() {
+    throw Error('not implemented')
+  }
+
   /** @returns {number} */
   length() {
     throw Error('not implemented')
@@ -47,7 +52,19 @@ class Utf8MatcherInput extends MatcherInputBase {
   /** @param {Uint8Array|number[]|null} bytes */
   constructor(bytes = null) {
     super()
-    this.bytes = bytes
+    // What the caller gave: handed back where the input is handed back (a replacer function)
+    this.given = bytes
+    // A plain array of numbers is read once, here: every search of a Matcher gets the bytes
+    /** @type {Uint8Array|null} */
+    this.bytes = Utils.toBytes(bytes)
+    if (this.bytes !== null) {
+      Utils.checkLength(this.bytes.length)
+    }
+  }
+
+  /** @returns {Uint8Array|number[]|null} the byte array as it was given */
+  asGiven() {
+    return this.given
   }
 
   getEncoding() {
@@ -63,7 +80,7 @@ class Utf8MatcherInput extends MatcherInputBase {
 
   /**
    *
-   * @returns {Uint8Array|number[]|null}
+   * @returns {Uint8Array|null} the bytes that are searched
    */
   asBytes() {
     return this.bytes
@@ -83,6 +100,11 @@ class Utf16MatcherInput extends MatcherInputBase {
   constructor(charSequence = null) {
     super()
     this.charSequence = charSequence
+  }
+
+  /** @returns {string|null} */
+  asGiven() {
+    return this.charSequence
   }
 
   getEncoding() {
@@ -120,8 +142,8 @@ class MatcherInput {
    * @returns {Utf16MatcherInput}
    */
   static utf16(charSequence) {
-    Utils.checkInput(charSequence)
-    return new Utf16MatcherInput(charSequence)
+    Utils.checkStringInput(charSequence)
+    return new Utf16MatcherInput(Utils.toText(charSequence))
   }
 
   /**
@@ -129,11 +151,12 @@ class MatcherInput {
    * @returns {Utf8MatcherInput}
    */
   static utf8(input) {
+    Utils.checkInput(input)
     if (Utils.isByteArray(input)) {
       return new Utf8MatcherInput(input)
     }
 
-    return new Utf8MatcherInput(Utils.stringToUtf8ByteArray(input))
+    return new Utf8MatcherInput(Utils.stringToUtf8ByteArray(Utils.toText(input)))
   }
 }
 

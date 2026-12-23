@@ -13,6 +13,10 @@ class MachineInputBase {
   constructor() {
     this.start = 0
     this.end = 0
+    // Where the text around the input ends: context() looks at the character at |end| when
+    // there is one. It is |end| unless the input is the beginning of a longer text (RE2 keeps
+    // the same two things apart as "text" and "context").
+    this.contextEnd = 0
   }
 
   // can we look ahead without losing info?
@@ -26,12 +30,12 @@ class MachineInputBase {
     return this.end - this.start
   }
 
-  hasString() {
-    return false
+  indexOfString() {
+    return -1
   }
 
-  hasAnyString() {
-    return false
+  indexOfAnyString() {
+    return -1
   }
 
   // Helper for the exact-literal fast-path execution router
@@ -46,26 +50,35 @@ class MachineUTF8Input extends MachineInputBase {
   // step() result for an invalid byte: U+FFFD (Go's utf8.RuneError) with width 1.
   static RUNE_ERROR_STEP = (Unicode.RUNE_ERROR << 3) | 1
 
-  constructor(bytes, start = 0, end = bytes.length) {
+  constructor(bytes, start = 0, end = bytes.length, contextEnd = end) {
     super()
+    Utils.checkLength(end)
     this.bytes = bytes
     this.start = start
     this.end = end
+    this.contextEnd = contextEnd
   }
 
-  hasString(prefilter, pos) {
+  // The position at or after |pos| where the string of |prefilter| first occurs, or -1.
+  indexOfString(prefilter, pos) {
     const target = prefilter.bytes
-    if (target.length === 0) return true
+    if (target.length === 0) return pos
 
     // Reuse the high-speed indexOf method already implemented below
     const idx = this.indexOf(this.bytes, target, this.start + pos)
-    return idx !== -1 && idx <= this.end - target.length
+    return idx !== -1 && idx <= this.end - target.length ? idx - this.start : -1
   }
 
   // Executes a high-speed, single - pass search for multiple literal strings
   // simultaneously using an Aho-Corasick automaton.
-  hasAnyString(prefilter, pos) {
-    return prefilter.automaton8().searchUTF8(this.bytes, this.start + pos, this.end)
+  //
+  // Returns a position at or after |pos| such that one of the strings of |prefilter| occurs
+  // at or after it (it need not be where that string begins), or -1 if none occurs.
+  indexOfAnyString(prefilter, pos) {
+    const automaton = prefilter.automaton8()
+    const end = automaton.searchUTF8(this.bytes, this.start + pos, this.end)
+    // the string that ends at |end| begins at most the longest of them before it
+    return end < 0 ? -1 : Math.max(pos, end - automaton.maxLength - this.start)
   }
 
   // Returns the rune at the specified index; the units are
@@ -161,7 +174,7 @@ class MachineUTF8Input extends MachineInputBase {
     if (pos > this.start && pos <= this.end) {
       // The rune before pos, decoded like Go's utf8.DecodeLastRune.
       let start = pos - 1
-      r1 = this.bytes[start--]
+      r1 = this.bytes[start--] & 0xff
       if (r1 >= 128) {
         let lim = pos - 4
         if (lim < this.start) {
@@ -180,7 +193,15 @@ class MachineUTF8Input extends MachineInputBase {
         r1 = start + (r & 7) === pos ? r >> 3 : Unicode.RUNE_ERROR
       }
     }
-    const r2 = pos < this.end ? this.step(pos - this.start) >> 3 : -1
+    let r2 = -1
+    if (pos < this.end) {
+      r2 = this.step(pos - this.start) >> 3
+    } else if (pos < this.contextEnd) {
+      // Past the input but inside the text around it. Only an ASCII byte can be a word
+      // character or a newline, which is all that the context is about.
+      const b = this.bytes[pos] & 0xff
+      r2 = b < 0x80 ? b : Unicode.RUNE_ERROR
+    }
     return Utils.emptyOpContext(r1, r2)
   }
 
@@ -234,22 +255,29 @@ class MachineUTF8Input extends MachineInputBase {
 
 // |pos| and |width| are in JS "char" units.
 class MachineUTF16Input extends MachineInputBase {
-  constructor(charSequence, start = 0, end = charSequence.length) {
+  constructor(charSequence, start = 0, end = charSequence.length, contextEnd = end) {
     super()
     this.charSequence = charSequence
     this.start = start
     this.end = end
+    this.contextEnd = contextEnd
   }
 
-  hasString(prefilter, pos) {
+  // The position at or after |pos| where the string of |prefilter| first occurs, or -1.
+  indexOfString(prefilter, pos) {
     const idx = this.charSequence.indexOf(prefilter.str, this.start + pos)
-    return idx !== -1 && idx <= this.end - prefilter.str.length
+    return idx !== -1 && idx <= this.end - prefilter.str.length ? idx - this.start : -1
   }
 
   // Executes a high-speed, single - pass search for multiple literal strings
   // simultaneously using an Aho-Corasick automaton.
-  hasAnyString(prefilter, pos) {
-    return prefilter.automaton16().searchUTF16(this.charSequence, this.start + pos, this.end)
+  //
+  // Returns a position at or after |pos| such that one of the strings of |prefilter| occurs
+  // at or after it (it need not be where that string begins), or -1 if none occurs.
+  indexOfAnyString(prefilter, pos) {
+    const automaton = prefilter.automaton16()
+    const end = automaton.searchUTF16(this.charSequence, this.start + pos, this.end)
+    return end < 0 ? -1 : Math.max(pos, end - automaton.maxLength - this.start)
   }
 
   // Returns the rune at the specified index; the units are
@@ -304,7 +332,7 @@ class MachineUTF16Input extends MachineInputBase {
 
     // We only care about ASCII word runes and newlines for context boundaries
     const r1 = pos > this.start && pos <= this.end ? this.charSequence.charCodeAt(pos - 1) : -1
-    const r2 = pos < this.end ? this.charSequence.charCodeAt(pos) : -1
+    const r2 = pos < this.contextEnd ? this.charSequence.charCodeAt(pos) : -1
 
     return Utils.emptyOpContext(r1, r2)
   }
@@ -315,13 +343,17 @@ class MachineUTF16Input extends MachineInputBase {
 }
 
 class MachineInput {
-  static fromUTF8(bytes, start = 0, end = bytes.length) {
-    return new MachineUTF8Input(bytes, start, end)
+  // |contextEnd| is where the text around the input ends, when the input stops before it
+  // (see MachineInputBase).
+  static fromUTF8(bytes, start = 0, end = bytes.length, contextEnd = end) {
+    return new MachineUTF8Input(Utils.toBytes(bytes), start, end, contextEnd)
   }
 
-  static fromUTF16(charSequence, start = 0, end = void 0) {
-    Utils.checkInput(charSequence)
-    return new MachineUTF16Input(charSequence, start, end ?? charSequence.length)
+  static fromUTF16(charSequence, start = 0, end = void 0, contextEnd = void 0) {
+    Utils.checkStringInput(charSequence)
+    charSequence = Utils.toText(charSequence)
+    end = end ?? charSequence.length
+    return new MachineUTF16Input(charSequence, start, end, contextEnd ?? end)
   }
 }
 

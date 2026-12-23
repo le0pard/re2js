@@ -266,3 +266,35 @@ describe('Invalid UTF-8 input never matches as a different character', () => {
     expect(RE2JS.compile('\\x{FFFD}+').matcher(input).replaceAll('?')).toBe('a?a?a?a')
   })
 })
+
+// A byte array may be a plain array of numbers. step() takes each number as a byte (& 0xff);
+// context() must read them the same way, or the two disagree on what a position is next to.
+describe('Bytes given as numbers outside 0..255', () => {
+  const groups = (pattern, input) => {
+    const m = RE2JS.compile(pattern).exec(input)
+    return m === null ? null : [m.index, ...Array.from(m)]
+  }
+
+  it.each([
+    ['(a)(?:($)|())', [97, -61, -87]],
+    ['(a)(?:(\\b)|())', [97, 353]],
+    ['(?m)^a', [-61, -87, 97]],
+    ['(?m)^a', [266, 97]],
+    ['\\ba', [353, 97]],
+    ['a\\B', [97, -159]]
+  ])('%s on %j matches as on the same bytes', (pattern, numbers) => {
+    const bytes = Uint8Array.from(numbers.map((n) => n & 0xff))
+    expect(groups(pattern, numbers)).toEqual(groups(pattern, bytes))
+    const input = MachineInput.fromUTF8(numbers)
+    const reference = MachineInput.fromUTF8(bytes)
+    for (let pos = 0; pos <= numbers.length; pos++) {
+      expect(input.context(pos), `context at ${pos}`).toBe(reference.context(pos))
+    }
+    // and where the input stops before the text does
+    for (let end = 0; end <= numbers.length; end++) {
+      const cut = MachineInput.fromUTF8(numbers, 0, end, numbers.length)
+      const cutReference = MachineInput.fromUTF8(bytes, 0, end, bytes.length)
+      expect(cut.context(end), `context at the cut ${end}`).toBe(cutReference.context(end))
+    }
+  })
+})

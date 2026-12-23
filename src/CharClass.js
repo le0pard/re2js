@@ -1,13 +1,30 @@
 import { RE2Flags } from './RE2Flags.js'
 import { Unicode } from './Unicode.js'
 import { Utils } from './Utils.js'
+// For an array that toGrowableArray() handed out: the length at which the class it holds is
+// cleaned next (see CharClass.cleanAt). A builder made over that array later takes it up again.
+const cleanAtOfArray = new WeakMap()
+
 /**
  * A "builder"-style helper class for manipulating character classes represented as an array of
  * pairs of runes [lo, hi], each denoting an inclusive interval.
  *
  * All methods mutate the internal state and return {@code this}, allowing operations to be chained.
+ *
+ * The array is a list, not a set: appending only merges a range with the last two, and
+ * cleanClass() sorts and merges the rest. Go and re2j clean a class once, when it is complete,
+ * so a class written as [\pL\pL\pL...] holds every range of \pL once per mention until then:
+ * hundreds of megabytes for a few KB of pattern, in a class that ends up as one table, and no
+ * limit of the parser sees the list while it grows. Here the list is cleaned whenever it has
+ * doubled since it was last clean, so it never holds more than twice the ranges its set took
+ * then (or MIN_CLEAN_LENGTH entries), and the cleaning costs a constant factor.
  */
 class CharClass {
+  // A list shorter than this is not cleaned while it grows. It is more than any single item of
+  // a class appends (a case-folded Unicode table comes to about 2,600 entries), so a class of
+  // ordinary size is cleaned once, at the end, as before.
+  static MIN_CLEAN_LENGTH = 4096
+
   // Exposed, since useful for debugging CharGroups too.
   static charClassToString(r, len) {
     let result = '['
@@ -53,6 +70,9 @@ class CharClass {
     /** @type {number[]|Int32Array} */
     this.r = r // inclusive ranges, pairs of [lo,hi].  r.length is even.
     this.len = r.length // prefix of |r| that is defined.  Even.
+    // The length at which the list is cleaned next: twice its length when it was last clean.
+    // A list that comes from elsewhere may be anything, so it gets to double once.
+    this.cleanAt = cleanAtOfArray.get(r) ?? Math.max(CharClass.MIN_CLEAN_LENGTH, 2 * this.len)
   }
 
   // Returns the character class as an int array.  Subsequent CharClass
@@ -69,12 +89,18 @@ class CharClass {
   // Returns the character class as a plain array that further CharClass operations can keep
   // appending to, without copying when the class is already backed by one. Used by the parser
   // while a class is being accumulated; toArray() produces the final form.
+  //
+  // The parser makes a new builder over the array for every alternative it merges in
+  // (Parser.mergeCharClass), so the array carries the point of its next cleaning with it.
   toGrowableArray() {
-    if (Array.isArray(this.r)) {
-      this.r.length = this.len
-      return this.r
+    let array = this.r
+    if (Array.isArray(array)) {
+      array.length = this.len
+    } else {
+      array = Array.from(array.subarray(0, this.len))
     }
-    return Array.from(this.r.subarray(0, this.len))
+    cleanAtOfArray.set(array, this.cleanAt)
+    return array
   }
 
   // cleanClass() sorts the ranges (pairs of elements) of this CharClass,
@@ -140,6 +166,11 @@ class CharClass {
       }
     }
 
+    if (this.len >= this.cleanAt) {
+      // The list has doubled since it was last clean (see the comment on the class).
+      this.cleanClass()
+      this.cleanAt = Math.max(CharClass.MIN_CLEAN_LENGTH, 2 * this.len)
+    }
     this.r[this.len++] = lo
     this.r[this.len++] = hi
     return this
@@ -168,12 +199,35 @@ class CharClass {
       hi = Unicode.MAX_FOLD
     }
 
-    // Brute force.  Depend on appendRange to coalesce ranges on the fly.
-    for (let c = lo; c <= hi; c++) {
-      this.appendRange(c, c)
-
-      for (let f = Unicode.simpleFold(c); f !== c; f = Unicode.simpleFold(f)) {
-        this.appendRange(f, f)
+    // Go and re2j use brute force here: they append every rune of the range and its orbit, one
+    // by one. That costs the width of the range, up to 125,000 steps for the six characters of
+    // (?i)[B-\x{1e942}], and most of those runes fold to nothing. A class of such ranges took
+    // seconds to parse, while it compiles to one instruction that no limit of the parser ever
+    // sees.
+    //
+    // The range is appended once instead, and then the folds of the runes in it that have any,
+    // which Unicode.foldOrbits() lists in order. A fold inside the range is already there. The
+    // cost is the number of runes with a fold in the range, about 3,000 at most, whatever its
+    // width. For a single rune this appends exactly what the loop did, in the same order.
+    this.appendRange(lo, hi)
+    const { runes, start, partners } = Unicode.foldOrbits()
+    // the first rune with a fold that is not below lo
+    let i = 0
+    let end = runes.length
+    while (i < end) {
+      const mid = (i + end) >>> 1
+      if (runes[mid] < lo) {
+        i = mid + 1
+      } else {
+        end = mid
+      }
+    }
+    for (; i < runes.length && runes[i] <= hi; i++) {
+      for (let j = start[i]; j < start[i + 1]; j++) {
+        const f = partners[j]
+        if (f < lo || f > hi) {
+          this.appendRange(f, f)
+        }
       }
     }
     return this

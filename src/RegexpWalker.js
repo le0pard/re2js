@@ -10,6 +10,11 @@
  *   stops visiting the remaining children.
  * - `leave(re, state)` after the last child; it returns the result for `re`.
  *
+ * A state is created with a `result` property of its own, undefined until there is a result
+ * (and handlers do the same for every property they test for absence). Read from an object
+ * that lacks it, the property would be looked up on Object.prototype, where other code on the
+ * page may have put one of that name (prototype pollution).
+ *
  * Counted repetitions expand into one nesting level per copy, so the simplified tree can be
  * thousands of levels deep; recursion over it would overflow the JS stack, which has no fixed
  * relation to the parser's nesting limit. This walk keeps its frames on the heap instead.

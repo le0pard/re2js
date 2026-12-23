@@ -83,6 +83,8 @@ class AhoCorasick {
     }
     this.fail = fail
     this.match = match
+    // The length of the longest word
+    this.maxLength = depth.reduce((a, b) => Math.max(a, b), 0)
   }
 
   // Returns the child of |node| for |u|, or -1.
@@ -113,22 +115,48 @@ class AhoCorasick {
     }
   }
 
+  // The index after the first word that ends in [start, end), or -1 if none does.
   searchUTF16(charSeq, start, end) {
     let node = 0
     for (let i = start; i < end; i++) {
       node = this.advance(node, charSeq.charCodeAt(i))
-      if (this.match[node] === 1) return true
+      if (this.match[node] === 1) return i + 1
     }
-    return false
+    return -1
   }
 
   searchUTF8(bytes, start, end) {
     let node = 0
     for (let i = start; i < end; i++) {
       node = this.advance(node, bytes[i])
-      if (this.match[node] === 1) return true
+      if (this.match[node] === 1) return i + 1
     }
-    return false
+    return -1
+  }
+}
+
+// What the searches of one prefilter have found in one input, for the searches that follow.
+//
+// The prefilter says whether a match can begin at or after a position, and looks through the
+// rest of the input to say so. A loop over all matches asks after every match. Asked afresh
+// each time, a string that is not in the input is looked for to the end every time, and the
+// loop takes the square of the input: (?:https?|ftp)://\S+|www\.\S+ over 640 KB of
+// "www.example.com " took 37 s. But what a search finds holds for later positions too: a
+// string that does not occur from one position on does not occur from a later one, and one
+// that occurs at some index occurs from every position up to that index. With that kept for
+// every string (or set of strings) that the prefilter looks for, the searches of a loop go
+// through the input once in all.
+class PrefilterState {
+  constructor(slots) {
+    // For the node with slot k: from[k] is the position its last search began at (-1 before
+    // the first), and at[k] an index where what it looks for begins, at or after from[k], or
+    // -1 if there is none.
+    this.from = new Int32Array(slots).fill(-1)
+    this.at = new Int32Array(slots)
+  }
+
+  reset() {
+    this.from.fill(-1)
   }
 }
 
@@ -154,6 +182,10 @@ class Prefilter {
     this.allExact = false
     this.ac16 = null
     this.ac8 = null
+    // For a node that searches the input (EXACT, or an OR of EXACT nodes): its place in a
+    // PrefilterState. For the root: the number of such nodes below it (see PrefilterTree.build).
+    this.slot = -1
+    this.slots = 0
   }
 
   automaton16() {
@@ -180,39 +212,79 @@ class Prefilter {
     return this.ac8
   }
 
-  eval(input, pos) {
+  // Whether a match can begin at or after |pos| of |input|. |state| is what earlier searches
+  // of the same input have found (see PrefilterState), or null.
+  eval(input, pos, state = null) {
     switch (this.type) {
       case Prefilter.Type.NONE:
         return true
       case Prefilter.Type.EXACT:
-        return input.hasString(this, pos)
+        return this.occursFrom(input, pos, state)
       case Prefilter.Type.AND:
         for (let i = 0; i < this.subs.length; i++) {
-          if (!this.subs[i].eval(input, pos)) return false
+          if (!this.subs[i].eval(input, pos, state)) return false
         }
         return true
       case Prefilter.Type.OR:
         if (this.allExact) {
-          return input.hasAnyString(this, pos)
+          return this.occursFrom(input, pos, state)
         }
         for (let i = 0; i < this.subs.length; i++) {
-          if (this.subs[i].eval(input, pos)) return true
+          if (this.subs[i].eval(input, pos, state)) return true
         }
         return false
       default:
         return true
     }
   }
+
+  // Whether the string of this node (or one of its strings) occurs at or after |pos|.
+  occursFrom(input, pos, state) {
+    if (state === null) {
+      return (
+        (this.allExact ? input.indexOfAnyString(this, pos) : input.indexOfString(this, pos)) >= 0
+      )
+    }
+    const from = state.from[this.slot]
+    if (from >= 0 && pos >= from) {
+      const at = state.at[this.slot]
+      if (at < 0 || pos <= at) {
+        return at >= 0
+      }
+    }
+    const at = this.allExact ? input.indexOfAnyString(this, pos) : input.indexOfString(this, pos)
+    state.from[this.slot] = pos
+    state.at[this.slot] = at
+    return at >= 0
+  }
 }
 
 class PrefilterTree {
-  // build returns the prefilter for the (simplified) regexp re: the literal strings every match
-  // must contain, as a tree of EXACT, AND and OR nodes, already simplified. The regexp is walked
+  // build returns the prefilter for the regexp re: the literal strings every match must
+  // contain, as a tree of EXACT, AND and OR nodes, already simplified. The regexp is walked
   // bottom-up without recursion (see RegexpWalker); enter/child/leave are the handler, and each
   // AND or OR node is simplified as its children arrive.
+  //
+  // re is the regexp as parsed, before Simplify (see RE2.compileImpl): a counted repetition is
+  // one node here, and requires what its subexpression requires when it has to match at least
+  // once.
   static build(re) {
     if (!re) return new Prefilter(Prefilter.Type.NONE)
-    return RegexpWalker.walk(re, PrefilterTree.WALKER)
+    const root = RegexpWalker.walk(re, PrefilterTree.WALKER)
+    // Number the nodes that search the input, for PrefilterState. An OR of EXACT nodes is one
+    // search; the tree above them is small (Prefilter.MAX_SCANS).
+    let slots = 0
+    const stack = [root]
+    while (stack.length > 0) {
+      const node = stack.pop()
+      if (node.type === Prefilter.Type.EXACT || node.allExact) {
+        node.slot = slots++
+      } else {
+        for (const sub of node.subs) stack.push(sub)
+      }
+    }
+    root.slots = slots
+    return root
   }
 
   static WALKER = {
@@ -253,19 +325,19 @@ class PrefilterTree {
       case Regexp.Op.CAPTURE:
       case Regexp.Op.PLUS:
         // The prefilter of the subexpression
-        return { sub: null }
+        return { result: void 0, subs: null, sub: null }
 
       case Regexp.Op.REPEAT:
         if (re.min >= 1) {
-          return { sub: null }
+          return { result: void 0, subs: null, sub: null }
         }
         return { result: new Prefilter(Prefilter.Type.NONE) }
 
       case Regexp.Op.CONCAT:
-        return { pf: new Prefilter(Prefilter.Type.AND), subs: [] }
+        return { result: void 0, pf: new Prefilter(Prefilter.Type.AND), subs: [] }
 
       case Regexp.Op.ALTERNATE:
-        return { pf: new Prefilter(Prefilter.Type.OR), subs: [] }
+        return { result: void 0, pf: new Prefilter(Prefilter.Type.OR), subs: [] }
 
       default:
         // Lookbehinds, anchors, classes and everything else require no particular string
@@ -274,7 +346,7 @@ class PrefilterTree {
   }
 
   static child(re, state, s) {
-    if (state.subs === void 0) {
+    if (state.subs === null) {
       state.sub = s
       return
     }
@@ -307,7 +379,7 @@ class PrefilterTree {
   }
 
   static leave(re, state) {
-    if (state.subs === void 0) {
+    if (state.subs === null) {
       return state.sub
     }
     const pf = state.pf
@@ -381,4 +453,4 @@ class PrefilterTree {
   }
 }
 
-export { Prefilter, PrefilterTree, AhoCorasick }
+export { Prefilter, PrefilterState, PrefilterTree, AhoCorasick }

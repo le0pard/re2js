@@ -107,9 +107,12 @@ class TranslateRegExpString {
       data = data.source
     }
 
-    if (typeof data !== 'string') {
+    // Anything else is handed back as it is (the tests pin this); RE2JS.compile() rejects it
+    if (!Utils.isString(data)) {
       return data
     }
+    // a String object is translated like the string it holds
+    data = Utils.toText(data)
 
     let result = ''
     let changed = false

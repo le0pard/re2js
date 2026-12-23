@@ -117,6 +117,59 @@ const genEqualsIgnoreCases = () => {
   return testCases
 }
 
+describe('#foldOrbits', () => {
+  const { runes, start, partners } = Unicode.foldOrbits()
+
+  it('lists exactly the runes that simpleFold maps to another rune, in ascending order', () => {
+    const listed = new Set(runes)
+    expect(listed.size).toBe(runes.length)
+    for (let i = 1; i < runes.length; i++) {
+      expect(runes[i]).toBeGreaterThan(runes[i - 1])
+    }
+    let wrong = 0
+    for (let r = 0; r <= Unicode.MAX_FOLD + 0x1000; r++) {
+      if ((Unicode.simpleFold(r) !== r) !== listed.has(r)) wrong++
+    }
+    expect(wrong).toBe(0)
+  })
+
+  it('spans the folding interval', () => {
+    // MIN_FOLD and MAX_FOLD are the first and the last rune that folds
+    expect(runes[0]).toBe(Unicode.MIN_FOLD)
+    expect(runes[runes.length - 1]).toBe(Unicode.MAX_FOLD)
+  })
+
+  it('holds the rest of the orbit of each rune, in simpleFold order', () => {
+    expect(start).toHaveLength(runes.length + 1)
+    expect(start[runes.length]).toBe(partners.length)
+    for (let i = 0; i < runes.length; i++) {
+      const orbit = []
+      for (let f = Unicode.simpleFold(runes[i]); f !== runes[i]; f = Unicode.simpleFold(f)) {
+        orbit.push(f)
+      }
+      expect(
+        Array.from(partners.subarray(start[i], start[i + 1])),
+        `U+${runes[i].toString(16)}`
+      ).toEqual(orbit)
+      expect(orbit.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('knows the orbits of k and s, which have three members', () => {
+    const orbitOf = (r) => {
+      const i = runes.indexOf(r)
+      return Array.from(partners.subarray(start[i], start[i + 1]))
+    }
+    expect(orbitOf(0x4b)).toEqual([0x6b, 0x212a]) // K: k, Kelvin sign
+    expect(orbitOf(0x73)).toEqual([0x17f, 0x53]) // s: long s, S
+    expect(orbitOf(0x41)).toEqual([0x61])
+  })
+
+  it('is built once', () => {
+    expect(Unicode.foldOrbits()).toBe(Unicode.foldOrbits())
+  })
+})
+
 describe('#equalsIgnoreCase', () => {
   it.each(genEqualsIgnoreCases())('#equalsIgnoreCase(%i, %i) === %p', (r1, r2, expected) => {
     expect(Unicode.equalsIgnoreCase(r1, r2)).toEqual(expected)

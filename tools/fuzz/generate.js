@@ -22,6 +22,25 @@ CLASSES.push(
   '\\p{Lu}'
 )
 CLASSES.push('\\P{Ll}', '\\p{^Greek}', '[^\\s\\S]')
+// Classes whose parsing has had bugs of its own: a "[:" that names no POSIX class, the same
+// table several times in one class, case folding of ranges and of tables
+CLASSES.push('[[:a]', '[a[:b]', '[[:alpha:][:digit:]_]', '[[:alpha:][:a]', '[\\pL\\pN]')
+CLASSES.push('[\\pL\\pL\\PL]', '[^\\pL\\d]', '(?i:[k-s])', '(?i:[B-\\x{1e942}])')
+CLASSES.push('(?i:[\\x{100}-\\x{17f}])', '(?i:\\p{Lu})', '(?i:[^k])', '[\\x{10000}-\\x{10ffff}]')
+
+// Groups that match nothing or may be left out. Where the match ends right after one, its
+// submatches depend on what follows the match ($, \\b).
+const GROUPS = [
+  '()',
+  '(|a)',
+  '(a|)',
+  '(?:(a)?)',
+  '(a*)',
+  '((a)|b)',
+  '(a)$',
+  '(a)\\b',
+  '(a|ab)(c|bcd|)'
+]
 
 const ASSERTIONS = ['^', '$', '\\A', '\\z', '\\b', '\\B', '(?m:^)', '(?m:$)']
 
@@ -35,20 +54,36 @@ LOOKBEHINDS.push('(?<=^a*)', '(?<=😀)', '(?<=\\b)', '(?<!(?:a|b)x)')
 const JUNK = ['(', ')', '[', '{', '}', '{2}', '*', '\\', '\\8', '\\Z', '\\C', '(?P<n>', '(?<n']
 JUNK.push('[z-a]', '\\p{Bogus}', '(?x)', 'x{2,1}', 'x{1001}', '(?i', '(?P=n)', '[[:foo:]]', '\\Q')
 JUNK.push('{,2}', '**', '\\p{constructor}', '\\P{toString}') // names inherited by JS objects
+JUNK.push('[[:]', '[[:a:]]', '[[:alpha:]', '[[:a][[:alpha:]]', '[a-\\pL]')
 
-const REPEATS = ['*', '+', '?', '{2}', '{1,3}', '{0,2}', '{2,}', '{0}']
+const REPEATS = ['*', '+', '?', '{2}', '{1,3}', '{0,2}', '{2,}', '{0}', '{1}', '{3,5}', '{0,1}']
 const PATTERN_FLAGS = ['', '', '', '(?i)', '(?s)', '(?m)', '(?U)', '(?ims)']
 
 // A random pattern. |lookbehinds| adds captureless lookbehinds (an re2js extension), |junk|
 // adds fragments that are often invalid.
 export const makePattern = (random, { lookbehinds = false, junk = false } = {}) => {
+  // One in twenty has many groups, one in twenty is a sequence anchored at the start
+  if (random.chance(0.05)) return makeManyGroups(random, { lookbehinds })
+  if (random.chance(0.05)) return makeAnchoredSequence(random)
   let names = 0
   const atom = (depth) => {
     const r = random.next()
     if (junk && r < 0.03) return random.pick(JUNK)
     if (lookbehinds && r < 0.1) return random.pick(LOOKBEHINDS)
     if (r < 0.6 || depth > 2) {
-      return random.pick(random.pick([LITERALS, LITERALS, CLASSES, CLASSES, ASSERTIONS, FLAGS]))
+      return random.pick(
+        random.pick([
+          LITERALS,
+          LITERALS,
+          LITERALS,
+          CLASSES,
+          CLASSES,
+          CLASSES,
+          ASSERTIONS,
+          FLAGS,
+          GROUPS
+        ])
+      )
     }
     if (r < 0.72) return `(?:${sequence(depth + 1)})`
     if (r < 0.88) return `(${sequence(depth + 1)})`
@@ -72,6 +107,93 @@ export const makePattern = (random, { lookbehinds = false, junk = false } = {}) 
     : sequence(0)
   return random.pick(PATTERN_FLAGS) + body
 }
+
+// A sequence of groups anchored at the start, with no alternative and no repetition, that ends
+// in an assertion: a one-pass program whose match can end before the text does, so that what
+// the assertion sees depends on the character after the match.
+export const makeAnchoredSequence = (random) => {
+  const simple = [
+    'a',
+    'b',
+    'ab',
+    'x',
+    'K',
+    '1',
+    ' ',
+    '-',
+    'é',
+    '😀',
+    '\\d',
+    '\\w',
+    '\\s',
+    '[ab]',
+    '[^a]',
+    '.'
+  ]
+  let s = random.pick(['^', '^', '\\A', '(?m)^', '(?i)^'])
+  for (let n = random.int(4); n > 0; n--) {
+    const piece = random.pick(simple)
+    s += random.chance(0.6) ? `(${piece})` : piece
+  }
+  const end = random.pick(['\\b', '\\B', '$', '(?m:$)', '\\z', '()', ''])
+  return s + (random.chance(0.5) ? `(${end})` : end)
+}
+
+// A pattern of 17 to 60 groups, one after the other or as alternatives. More than 15 groups
+// are more than 32 capture slots, which the Pike VM copies in another way (Machine.copyCaps),
+// and many threads with slots of their own.
+export const makeManyGroups = (random, { lookbehinds = false } = {}) => {
+  const piece = () => {
+    const r = random.next()
+    const inner =
+      lookbehinds && r < 0.1
+        ? random.pick(LOOKBEHINDS) + random.pick(LITERALS)
+        : random.pick(random.pick([LITERALS, LITERALS, CLASSES, ASSERTIONS]))
+    const group = random.chance(0.15) ? `((${inner})|b)` : `(${inner})`
+    return random.chance(0.5) ? group : group + random.pick(['?', '*', '+', '{0,2}', '??'])
+  }
+  const pieces = Array.from({ length: 17 + random.int(44) }, piece)
+  const body = random.chance(0.5) ? pieces.join('') : pieces.join('|')
+  return random.pick(PATTERN_FLAGS) + (random.chance(0.3) ? `(?:${body})*` : body)
+}
+
+// One small piece of a pattern, for the fuzzer that repeats a piece to make large patterns
+export const makeAtom = (random, { lookbehinds = false } = {}) => {
+  if (lookbehinds && random.chance(0.15)) return random.pick(LOOKBEHINDS)
+  const lists = [LITERALS, LITERALS, CLASSES, CLASSES, ASSERTIONS, FLAGS, GROUPS]
+  const atom = random.pick(random.pick(lists))
+  // "(?i)" and the like would stand before a repetition operator
+  if (random.chance(0.6) || /^\(\?[a-zA-Z]+\)$/.test(atom)) return atom
+  return atom + random.pick(REPEATS)
+}
+
+// What can stand inside a character class
+const CLASS_ITEMS = [
+  'a',
+  'k',
+  'é',
+  '😀',
+  '-',
+  '\\]',
+  'a-z',
+  '0-9',
+  '\\d',
+  '\\W',
+  '\\s',
+  '\\pL',
+  '\\PL'
+]
+CLASS_ITEMS.push('\\p{Greek}', '\\pN', '\\p{Lu}', '[:alpha:]', '[:^digit:]', '[:a', '[', ':')
+CLASS_ITEMS.push(
+  '\\x{100}-\\x{17f}',
+  'B-\\x{1e942}',
+  '\\x{10000}-\\x{10ffff}',
+  '\\x{0}-\\x{10ffff}'
+)
+
+export const makeClassItem = (random) => random.pick(CLASS_ITEMS)
+
+export const makeTextPiece = (random) => random.pick(TEXT_PIECES)
 
 const TEXT_PIECES = ['a', 'b', 'c', 'x', 'A', 'K', 'k', 's', 'S', ' ', '_', '1', '-', '.', '\n']
 TEXT_PIECES.push('\t', 'é', 'É', 'β', '本', '😀', 'ab', 'K', 'ſ')

@@ -1,5 +1,8 @@
 import { Codepoint } from './Codepoint.js'
 import { UnicodeTables } from './UnicodeTables.js'
+// The index returned by Unicode.foldOrbits(), built on first use.
+let foldOrbits = null
+
 /**
  * Utilities for dealing with Unicode better than JS does.
  */
@@ -127,6 +130,40 @@ class Unicode {
     // Like Go, which uses only its own tables, the JS runtime's case mapping (and its Unicode
     // version) never decides a fold.
     return r
+  }
+
+  // foldOrbits returns the runes that simpleFold maps to another rune, with the rest of the
+  // orbit of each:
+  //   runes     those runes, in ascending order
+  //   partners  the other members of the orbit of runes[i], in simpleFold order, at
+  //             partners[start[i]] up to partners[start[i + 1] - 1]
+  //
+  // There are about 3,000 such runes among the 125,000 between MIN_FOLD and MAX_FOLD. Code that
+  // folds a range goes through this index rather than through every rune of the range (see
+  // CharClass.appendFoldedRange). It is built on first use from what simpleFold itself answers,
+  // so the two cannot disagree: a rune folds to another one only if it is in the orbit table or
+  // is an ASCII letter.
+  static foldOrbits() {
+    if (foldOrbits === null) {
+      const candidates = Array.from(UnicodeTables.CASE_ORBIT.keys())
+      for (let r = 0; r <= Unicode.MAX_ASCII; r++) {
+        if (!UnicodeTables.CASE_ORBIT.has(r)) {
+          candidates.push(r)
+        }
+      }
+      const runes = candidates.filter((r) => Unicode.simpleFold(r) !== r).sort((a, b) => a - b)
+      const start = new Int32Array(runes.length + 1)
+      const partners = []
+      for (let i = 0; i < runes.length; i++) {
+        start[i] = partners.length
+        for (let f = Unicode.simpleFold(runes[i]); f !== runes[i]; f = Unicode.simpleFold(f)) {
+          partners.push(f)
+        }
+      }
+      start[runes.length] = partners.length
+      foldOrbits = { runes: Int32Array.from(runes), start, partners: Int32Array.from(partners) }
+    }
+    return foldOrbits
   }
 
   // equalsIgnoreCase performs case-insensitive equality comparison

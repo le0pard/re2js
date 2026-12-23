@@ -68,11 +68,11 @@ class Simplify {
       case Regexp.Op.STAR:
       case Regexp.Op.PLUS:
       case Regexp.Op.QUEST:
-        return { sub: null }
+        return { result: void 0, subs: null, sub: null }
 
       case Regexp.Op.CONCAT:
       case Regexp.Op.ALTERNATE:
-        return { subs: [], changed: false }
+        return { result: void 0, subs: [], changed: false }
 
       case Regexp.Op.REPEAT:
         // Special special case: x{0} matches the empty string
@@ -80,7 +80,7 @@ class Simplify {
         if (re.min === 0 && re.max === 0) {
           return { result: new Regexp(Regexp.Op.EMPTY_MATCH) }
         }
-        return { sub: null }
+        return { result: void 0, subs: null, sub: null }
 
       default:
         return { result: re }
@@ -88,7 +88,7 @@ class Simplify {
   }
 
   static child(re, state, nsub, i) {
-    if (state.subs === void 0) {
+    if (state.subs === null) {
       state.sub = nsub
       return
     }

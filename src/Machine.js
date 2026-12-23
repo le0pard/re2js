@@ -16,6 +16,11 @@ class Queue {
     this.sparse = new Int32Array(numInst) // may contain stale but in-bounds values.
     this.densePcs = new Int32Array(numInst) // may contain stale pc in slots >= size
     this.denseCaps = null // Allocated on demand based on ncap
+    // The threads of the queue: its entries that wait for a character or report a match. Only
+    // they have capture slots, |ncap| each, at threadOf[j] * ncap for the entry at dense
+    // index j. The other entries are instructions that add() has already followed.
+    this.threadOf = new Int32Array(numInst) // may contain stale values for entries without slots
+    this.threads = 0
     this.size = 0
     this.ncap = 0
     // Number of queued instructions of the main pattern that can still consume input or report a
@@ -24,10 +29,12 @@ class Queue {
     this.mainThreads = 0
   }
 
-  // Capture slots are kept in one flat array, ncap per dense slot. It starts small and grows
-  // in growCaps() as slots are used, so memory follows the threads actually queued at a
+  // Capture slots are kept in one flat array, ncap per thread. It starts small and grows in
+  // growCaps() as threads are queued, so memory follows the threads actually queued at a
   // position (Go and RE2 allocate capture arrays per thread, from a pool) rather than costing
-  // numInst x ncap integers up front for every program with many groups.
+  // numInst x ncap integers up front for every program with many groups, or ncap integers for
+  // every instruction that a position reaches: a program of nested groups queues hundreds of
+  // ALT and CAPTURE instructions for each thread.
   static INITIAL_THREADS = 32
 
   init(ncap) {
@@ -65,6 +72,7 @@ class Queue {
   clear() {
     // The sparse set logic safely ignores stale integers in Typed Arrays.
     this.size = 0
+    this.threads = 0
     this.mainThreads = 0
   }
 
@@ -115,6 +123,12 @@ class LookbehindState {
 //
 // Called by RE2.doExecute.
 class Machine {
+  // Up to this many capture slots (15 groups and the match) are copied one by one. With 32
+  // slots the loop and a copy in one piece take the same time in V8 and in JavaScriptCore
+  // (about 35 ns and 20 ns); the loop takes 4 ns for 2 slots and 8 microseconds for 8,192,
+  // the copy in one piece 30 ns and 0.4 microseconds.
+  static MAX_LOOP_COPY = 32
+
   static fromRE2(re2) {
     const m = new Machine()
     m.prog = re2.prog
@@ -186,7 +200,6 @@ class Machine {
     }
     this.matched = false
     this.matchcap.fill(-1)
-
     const hasLookbehinds = this.prog.numLb > 0
     // The main pattern is only spawned once the scan reaches the requested start position.
     const matchStartPos = pos
@@ -219,12 +232,9 @@ class Machine {
       width1 = r & 7
     }
 
-    let flag
-    if (currentPos === 0) {
-      flag = Utils.emptyOpContext(-1, rune)
-    } else {
-      flag = input.context(currentPos)
-    }
+    // The input may be the beginning of a longer text (see MachineInputBase.contextEnd), so the
+    // context is asked of the input also at position 0, where Go builds it from the first rune.
+    let flag = input.context(currentPos)
 
     // Lookbehind threads are queued before any main-pattern thread. The main pattern relies on this
     // order: lookbehind writes for a position happen before the checks that read them, and a match
@@ -244,10 +254,9 @@ class Machine {
         if ((startCond & Utils.EMPTY_BEGIN_TEXT) !== 0 && currentPos !== 0) {
           break
         }
-        if (
-          (anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) &&
-          currentPos !== 0
-        ) {
+        // An anchored match begins where the search does (position 0, except for ANCHOR_POS),
+        // and nothing is left of it. Before that position only lookbehind automata run.
+        if (anchor !== RE2Flags.UNANCHORED && currentPos > matchStartPos) {
           break
         }
         if (this.matched) {
@@ -285,7 +294,7 @@ class Machine {
           this.saveLookbehinds(lbState, runq, currentPos)
           saveLookbehinds = false
         }
-        if (!this.matched && (currentPos === 0 || anchor === RE2Flags.UNANCHORED)) {
+        if (!this.matched && (currentPos === matchStartPos || anchor === RE2Flags.UNANCHORED)) {
           if (this.ncap > 0) {
             this.matchcap[0] = currentPos
           }
@@ -379,7 +388,10 @@ class Machine {
       for (let j = 0; j < runq.size; j++) {
         const pc = runq.densePcs[j]
         const i = this.prog.inst[pc]
-        const capOffset = j * this.ncap
+        if (i.op !== Inst.MATCH && !Inst.isRuneOp(i.op)) {
+          continue
+        }
+        const capOffset = runq.threadOf[j] * this.ncap
 
         let add = false
         switch (i.op) {
@@ -430,7 +442,12 @@ class Machine {
     const longest = this.re2.longest
     for (let j = 0; j < runq.size; j++) {
       const pc = runq.densePcs[j]
-      const capOffset = j * this.ncap
+      const i = this.prog.inst[pc]
+      // Only a thread has capture slots (see Queue); add() has followed everything else.
+      if (i.op !== Inst.MATCH && !Inst.isRuneOp(i.op)) {
+        continue
+      }
+      const capOffset = runq.threadOf[j] * this.ncap
 
       if (
         longest &&
@@ -441,7 +458,6 @@ class Machine {
         continue
       }
 
-      const i = this.prog.inst[pc]
       let add = false
       switch (i.op) {
         case Inst.MATCH:
@@ -450,9 +466,7 @@ class Machine {
           }
           if (this.ncap > 0 && (!longest || !this.matched || this.matchcap[1] < pos)) {
             runq.denseCaps[capOffset + 1] = pos
-            for (let k = 0; k < this.ncap; k++) {
-              this.matchcap[k] = runq.denseCaps[capOffset + k]
-            }
+            this.copyCaps(this.matchcap, 0, runq.denseCaps, capOffset)
           }
           if (!longest) {
             // First-match mode: cut off all lower-priority threads.
@@ -513,6 +527,23 @@ class Machine {
     lbState.size = size
     lbState.pos = pos
     lbState.lbTable.set(this.lbTable)
+  }
+
+  // Copies the capture slots of a thread: |ncap| integers from src[srcOffset] to dst[dstOffset].
+  //
+  // Every thread that is queued gets a copy of all the slots, so with many groups this is
+  // where a search for submatches spends its time (threads times groups for each character).
+  // Many slots are copied in one piece; a few are copied one by one, which is faster than
+  // making the view that the copy in one piece needs.
+  copyCaps(dst, dstOffset, src, srcOffset) {
+    const ncap = this.ncap
+    if (ncap > Machine.MAX_LOOP_COPY) {
+      dst.set(src.subarray(srcOffset, srcOffset + ncap), dstOffset)
+      return
+    }
+    for (let c = 0; c < ncap; c++) {
+      dst[dstOffset + c] = src[srcOffset + c]
+    }
   }
 
   // add() follows all empty arrows from |pc| and enqueues every instruction reached, in the
@@ -580,14 +611,13 @@ class Machine {
               q.mainThreads++
             }
             if (this.ncap > 0) {
-              // Direct assignment utilizing Typed Array performance
-              const destOffset = d * this.ncap
+              // A thread: it gets the next free capture slots of the queue.
+              const destOffset = q.threads * this.ncap
+              q.threadOf[d] = q.threads++
               if (destOffset + this.ncap > q.denseCaps.length) {
                 q.growCaps(destOffset + this.ncap)
               }
-              for (let c = 0; c < this.ncap; c++) {
-                q.denseCaps[destOffset + c] = capArray[capOffset + c]
-              }
+              this.copyCaps(q.denseCaps, destOffset, capArray, capOffset)
             }
             pc = 0
             break
