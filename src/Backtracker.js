@@ -267,11 +267,8 @@ export class Backtracker {
 
     let matched = false
 
-    if (
-      (startCond & Utils.EMPTY_BEGIN_TEXT) !== 0 ||
-      anchor === RE2Flags.ANCHOR_START ||
-      anchor === RE2Flags.ANCHOR_BOTH
-    ) {
+    if ((startCond & Utils.EMPTY_BEGIN_TEXT) !== 0 || anchor !== RE2Flags.UNANCHORED) {
+      // An anchored match begins at |pos|: position 0, except for ANCHOR_POS.
       if (b.ncap > 0) {
         b.cap[0] = pos
       }

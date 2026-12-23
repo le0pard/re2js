@@ -76,9 +76,13 @@ class RE2 {
     const maxCap = re.maxCap()
     // Before simplifying, which can drop a named group (e.g. (?P<n>x){0}) but not its number
     const namedGroups = re.namedGroups
-    re = Simplify.simplify(re)
-
+    // The prefilter is built from the regexp as it is written. Simplifying writes a counted
+    // repetition out as copies (a{1000} becomes a thousand of a), which require what one copy
+    // requires: built from that, the prefilter of a 10 KB pattern took 1.4 million visits and
+    // 800 MB on the way. RE2 builds from the simplified regexp and gives up after 100,000
+    // visits; this way the work is bounded by the length of the pattern instead.
     const prefilter = PrefilterTree.build(re)
+    re = Simplify.simplify(re)
 
     const prog = Compiler.compileRegexp(re)
     const re2 = new RE2(expr, prog, maxCap, longest)
@@ -160,6 +164,10 @@ class RE2 {
       if (idx !== 0) return null
       matchStart = 0
       matchEnd = pLen
+    } else if (anchor === RE2Flags.ANCHOR_POS) {
+      if (input.index(this, pos) !== 0) return null
+      matchStart = pos
+      matchEnd = pos + pLen
     }
 
     if (matchStart < 0) return null
@@ -320,6 +328,30 @@ class RE2 {
     }
 
     return this.matchMachineInput(input, start, end, anchor, ngroup, lbState)
+  }
+
+  // Returns the positions of the first |ngroup| groups of the match at [start, end) of |input|,
+  // or null if there is no match there. The match is one that a search with |anchor| has
+  // already found; |contextEnd| is where the text that was searched ends.
+  //
+  // Only that match is gone over: the search begins at |start| and nowhere else, and the input
+  // stops at |end|, while \b, $ and (?m)$ at |end| still see the character that follows. RE2
+  // does the same once its DFA has located a match (re2.cc: "subtext1 = match", anchored). Go
+  // searches once with every capture slot, and re2j searches again from |start| without an
+  // anchor: every position of the match then starts a thread of its own, each with a full set
+  // of capture slots, and a regexp of n groups over a match of n characters costs n cubed.
+  //
+  // It finds the same submatches. Of all the ways to match that begin at |start|, the search
+  // took the one that leftmost-first (or leftmost-longest) matching prefers, and that one
+  // ends at |end|: cutting the input off there removes none that come before it. A thread
+  // that begins later never comes before one that begins at |start|. A search that had to
+  // match to the end of the text (ANCHOR_BOTH) began at position 0 and is simply done again.
+  submatches(input, start, end, contextEnd, anchor, ngroup, lbState = null) {
+    const machineInput = input.isUTF16Encoding()
+      ? MachineInput.fromUTF16(input.asCharSequence(), 0, end, contextEnd)
+      : MachineInput.fromUTF8(input.asBytes(), 0, end, contextEnd)
+    const at = anchor === RE2Flags.ANCHOR_BOTH ? anchor : RE2Flags.ANCHOR_POS
+    return this.executeEngine(machineInput, start, at, 2 * ngroup, lbState)
   }
 
   matchMachineInput(input, start, end, anchor, ngroup, lbState = null) {

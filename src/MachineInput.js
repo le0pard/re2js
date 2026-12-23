@@ -13,6 +13,10 @@ class MachineInputBase {
   constructor() {
     this.start = 0
     this.end = 0
+    // Where the text around the input ends: context() looks at the character at |end| when
+    // there is one. It is |end| unless the input is the beginning of a longer text (RE2 keeps
+    // the same two things apart as "text" and "context").
+    this.contextEnd = 0
   }
 
   // can we look ahead without losing info?
@@ -46,11 +50,12 @@ class MachineUTF8Input extends MachineInputBase {
   // step() result for an invalid byte: U+FFFD (Go's utf8.RuneError) with width 1.
   static RUNE_ERROR_STEP = (Unicode.RUNE_ERROR << 3) | 1
 
-  constructor(bytes, start = 0, end = bytes.length) {
+  constructor(bytes, start = 0, end = bytes.length, contextEnd = end) {
     super()
     this.bytes = bytes
     this.start = start
     this.end = end
+    this.contextEnd = contextEnd
   }
 
   hasString(prefilter, pos) {
@@ -180,7 +185,14 @@ class MachineUTF8Input extends MachineInputBase {
         r1 = start + (r & 7) === pos ? r >> 3 : Unicode.RUNE_ERROR
       }
     }
-    const r2 = pos < this.end ? this.step(pos - this.start) >> 3 : -1
+    let r2 = -1
+    if (pos < this.end) {
+      r2 = this.step(pos - this.start) >> 3
+    } else if (pos < this.contextEnd) {
+      // Past the input but inside the text around it. Only an ASCII byte can be a word
+      // character or a newline, which is all that the context is about.
+      r2 = this.bytes[pos] < 0x80 ? this.bytes[pos] : Unicode.RUNE_ERROR
+    }
     return Utils.emptyOpContext(r1, r2)
   }
 
@@ -234,11 +246,12 @@ class MachineUTF8Input extends MachineInputBase {
 
 // |pos| and |width| are in JS "char" units.
 class MachineUTF16Input extends MachineInputBase {
-  constructor(charSequence, start = 0, end = charSequence.length) {
+  constructor(charSequence, start = 0, end = charSequence.length, contextEnd = end) {
     super()
     this.charSequence = charSequence
     this.start = start
     this.end = end
+    this.contextEnd = contextEnd
   }
 
   hasString(prefilter, pos) {
@@ -304,7 +317,7 @@ class MachineUTF16Input extends MachineInputBase {
 
     // We only care about ASCII word runes and newlines for context boundaries
     const r1 = pos > this.start && pos <= this.end ? this.charSequence.charCodeAt(pos - 1) : -1
-    const r2 = pos < this.end ? this.charSequence.charCodeAt(pos) : -1
+    const r2 = pos < this.contextEnd ? this.charSequence.charCodeAt(pos) : -1
 
     return Utils.emptyOpContext(r1, r2)
   }
@@ -315,13 +328,16 @@ class MachineUTF16Input extends MachineInputBase {
 }
 
 class MachineInput {
-  static fromUTF8(bytes, start = 0, end = bytes.length) {
-    return new MachineUTF8Input(bytes, start, end)
+  // |contextEnd| is where the text around the input ends, when the input stops before it
+  // (see MachineInputBase).
+  static fromUTF8(bytes, start = 0, end = bytes.length, contextEnd = end) {
+    return new MachineUTF8Input(bytes, start, end, contextEnd)
   }
 
-  static fromUTF16(charSequence, start = 0, end = void 0) {
+  static fromUTF16(charSequence, start = 0, end = void 0, contextEnd = void 0) {
     Utils.checkInput(charSequence)
-    return new MachineUTF16Input(charSequence, start, end ?? charSequence.length)
+    end = end ?? charSequence.length
+    return new MachineUTF16Input(charSequence, start, end, contextEnd ?? end)
   }
 }
 

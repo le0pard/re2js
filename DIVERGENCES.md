@@ -122,15 +122,40 @@ These change how much work the parser does, not its result.
 | `maybeConcat` | `append` | the literal on the stack keeps a growable array |
 | `CharClass.appendFoldedRange` | appends every rune of the range and its folds, one by one | appends the range once, then the folds of the runes in it that have any, found through `Unicode.foldOrbits()` |
 | `CharClass.appendRange` | the list of ranges is sorted and merged once, when the class is complete | also whenever the list has doubled since it was last clean (`CharClass.cleanAt`) |
+| `Parser.parseNamedClass` | looks for `:]` in the rest of the pattern at every `[:` inside a class | keeps what a search found (`Parser.posixClassEnd`), so the pattern is searched once |
 | Checks after a prefix is removed, checks on a re-push, measuring a hoisted concatenation | measured again each time | see [Records of size and height](#records-of-size-and-height) |
 
 Folding a range rune by rune cost its width: 125,000 steps for `(?i)[B-\x{1e942}]`, and seconds for a few KB of such ranges, although the class compiles to one instruction. The ranges come out in another order than from Go's loop, which no caller sees, because a class is cleaned before it is used; for a single rune the order is the same. `Unicode.foldOrbits()` is built on first use from what `simpleFold` answers, so it needs no generated table of its own.
 
 A class is built as a list: appending merges a range only with the last two, and `cleanClass` sorts and merges the rest. Cleaned once, at the end, the list of `[\pL\pL\pL...]` (or of `\pL|\pL|\pL...`, which the parser merges into one class) holds every range of `\pL` once per mention: 2.9 GB for 180 KB of pattern, and a `RangeError` at twice that, for a class that compiles to one instruction. No limit of the parser sees this list. Here the list is cleaned whenever it has doubled since it was last clean, so it never holds more than twice the ranges its set took then, or `CharClass.MIN_CLEAN_LENGTH` (4096) entries; a class of ordinary size is still cleaned once, at the end. `Parser.mergeCharClass` makes a new builder over the same array for every alternative, so `toGrowableArray()` records the point of the next cleaning for the array it hands out, and the next builder takes it up. Cleaning early changes the order of the list and nothing else; the parse tree is the same.
 
-- **Guarded by:** `cost of factoring`, `groups around a regexp that is already measured` and `concatenations that grow through nested groups` in `Parser.test.js`; `.appendFoldedRange does not walk the range` and `a class is cleaned while it grows` in `CharClass.test.js`, and `#foldOrbits` in `Unicode.test.js`. They count operations instead of timing them, so they do not depend on the machine. `Parsing large patterns stays linear` in `stability.test.js` measures scaling.
+When no `:]` follows, every `[:` inside a class is two literal characters, found out by a search to the end of the pattern: `[[:a[:a[:a...]` cost the square of its length (256 KB: 29 s; 3 s in Go and 5 s in RE2, whose search is faster). The answer for one position is also the answer for every position up to the `:]` that was found, so one field keeps it. Names and error messages are the same as Go's, including a name that runs to a `:]` far away.
+
+- **Guarded by:** `POSIX class names are found without searching the pattern again`, `cost of factoring`, `groups around a regexp that is already measured` and `concatenations that grow through nested groups` in `Parser.test.js`; `.appendFoldedRange does not walk the range` and `a class is cleaned while it grows` in `CharClass.test.js`, and `#foldOrbits` in `Unicode.test.js`. They count operations instead of timing them, so they do not depend on the machine. `Parsing large patterns stays linear` in `stability.test.js` measures scaling.
 
 What remains: at the maximum nesting depth an alternation that gains many alternatives per level costs about 12 seconds per megabyte of pattern. Go and RE2 do the same work per level, without the bound on depth. The limits bound the work per character, not the length of the pattern.
+
+## Cost of matching and of the prefilter
+
+| Place | Go, re2j | RE2JS |
+| --- | --- | --- |
+| The submatches of a match (`Matcher.loadGroup`) | re2j searches again from the start of the match, unanchored; Go searches once with every capture slot | `RE2.submatches` goes over the match alone, anchored at both of its ends, as RE2 does after its DFA has located the match |
+| Capture slots of the Pike VM (`Machine.js`, `Queue`) | an array per thread | one flat array per queue, `ncap` slots per thread (`Queue.threadOf`), grown as threads are queued |
+| `PrefilterTree.build` (RE2JS only) | RE2 builds from the simplified regexp and gives up after 100,000 visits | built from the regexp as parsed, before `Simplify` |
+
+**Submatches.** A search first finds where the match is, with two capture slots. The submatches are then found by going over the match with all of them. Done as an unanchored search, every position of the match starts a thread of its own, each with a full copy of the slots: `(a)` 2,000 times over 2,000 characters took 7 s (1.6 s in Go, 0.09 s in RE2). `RE2.submatches` searches with `RE2Flags.ANCHOR_SPAN`: the match begins where the search does and ends where the input does, and the input ends at the end of the match. The match that was found is the one the search prefers among all matches, so it is also the one it prefers among those that are exactly that span.
+
+`ANCHOR_SPAN` is internal. `ANCHOR_START` and `ANCHOR_BOTH` keep their meaning: a match at position 0.
+
+The input of that search stops at the end of the match, but `\b`, `$` and `(?m)$` there must still see what follows. A machine input therefore has a `contextEnd` next to its `end` (RE2: `text` and `context`). **Engines ask the input for the context (`input.context(pos)`), also at position 0;** building it from the runes they have read gives the end of the text where the input merely stops.
+
+**Capture slots.** A queue holds every instruction that a position reaches; only those that wait for a character or report a match are threads. Slots laid out by queue entry cost `ncap` integers for each of the hundreds of `ALT` and `CAPTURE` instructions that nested groups queue per thread: 64 KB of them took 23 GB for a search over 99 characters (Go: 69 MB).
+
+**Prefilter.** `Simplify` writes `a{1000}` out as a thousand copies, which require what one copy requires. Built from that, the prefilter of a 10 KB pattern took 1.4 million visits and 800 MB of short-lived requirements. Built from the regexp as parsed, a counted repetition is one node, the work is bounded by the length of the pattern, and repeated requirements do not appear twice.
+
+- **Guarded by:** `the submatches of a match are found in the match alone` and `Machine capture slots belong to threads, not to queue entries` in `Machine.test.js`; `the submatches of a located match are those of one search with every slot` in `EngineConsistency.test.js`; `groups of a match that is followed by more text` in `Matcher.test.js`; `Prefilter size and cost bounds` in `Prefilter.test.js`.
+
+What remains, as in Go and RE2: every thread carries a copy of all capture slots, so a search for submatches costs threads times groups for each character of the match (`(a?)` 2,000 times over 2,000 characters: 7 s; Go 1.5 s, RE2 3 s). And a loop over all matches (`matchAll`, `replaceAll`, `split`) is quadratic in the text when an alternative that is tried first runs to the end of the text before a shorter one is taken (`a*b|a` over 40,000 `a`: 40 s; Go 15 s, RE2 1.5 s). The internal Go-style methods of `RE2` (`findSubmatch` and the like) still search once with every slot, as Go does.
 
 ## Other differences recorded in the source
 
@@ -152,6 +177,7 @@ What remains: at the maximum nesting depth an alternation that gains many altern
 4. **Groups are opened with `leftParen`.**
 5. **`Parser.sizeOf` is never below what the compiler emits,** apart from the two fixed instructions.
 6. **Rune tables of instructions are never written to.**
+7. **The context of a position comes from the input (`input.context(pos)`),** never from the runes an engine has read: the input may stop before the text does.
 
 ## Porting an upstream change
 

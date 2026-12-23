@@ -10,6 +10,7 @@ import { RE2 } from '../RE2.js'
 import { RE2Flags } from '../RE2Flags.js'
 import { RE2JS } from '../index.js'
 import { MachineInput } from '../MachineInput.js'
+import { MatcherInput } from '../MatcherInput.js'
 import { Backtracker } from '../Backtracker.js'
 import { Utils } from '../Utils.js'
 import { runEngines } from '../__utils__/engines.js'
@@ -295,5 +296,109 @@ describe('the prefilter never changes a result', () => {
       }
     }
     expect(withPrefilter).toBeGreaterThan(20)
+  })
+})
+
+// RE2.submatches goes over a match that a search has found: anchored at its start
+// (RE2Flags.ANCHOR_POS), in an input that stops at its end. Go searches once with every
+// capture slot. Both must find the same submatches, in every engine that the dispatcher can
+// pick for it.
+describe('the submatches of a located match are those of one search with every slot', () => {
+  const check = (re, text, bytes, withState) => {
+    const ncap = re.prog.numCap
+    const encodings = [
+      ['utf16', text.length, (end, contextEnd) => MachineInput.fromUTF16(text, 0, end, contextEnd)],
+      ['utf8', bytes.length, (end, contextEnd) => MachineInput.fromUTF8(bytes, 0, end, contextEnd)]
+    ]
+    let checked = 0
+    for (const [encoding, length, input] of encodings) {
+      // as in a Matcher: one state for an input, which the search that locates the match has
+      // used before the submatches are asked for
+      const lbState = withState ? re.createLookbehindState() : null
+      for (const [anchor, from] of [
+        [RE2Flags.UNANCHORED, 0],
+        [RE2Flags.UNANCHORED, Math.min(1, length)],
+        [RE2Flags.UNANCHORED, length],
+        [RE2Flags.ANCHOR_START, 0],
+        [RE2Flags.ANCHOR_BOTH, 0]
+      ]) {
+        const want = re.doExecuteNFA(input(length, length), from, anchor, ncap)
+        if (want === null) continue
+        checked++
+        const [start, end] = want
+        if (withState) {
+          expect(re.doExecuteNFA(input(length, length), from, anchor, 2, lbState)).toEqual([
+            start,
+            end
+          ])
+        }
+        const message = `${encoding} /${re.toString()}/ longest=${re.longest} anchor=${anchor} from=${from} on ${JSON.stringify(text)}`
+        const span = () => input(end, length)
+        // a search that had to match to the end of the text is done again as it was
+        const at = anchor === RE2Flags.ANCHOR_BOTH ? anchor : RE2Flags.ANCHOR_POS
+        expect(re.doExecuteNFA(span(), start, at, ncap, lbState), `nfa ${message}`).toEqual(want)
+        if (re.prog.numLb === 0 && Backtracker.shouldBacktrack(re.prog)) {
+          expect(
+            Backtracker.execute(re, span(), start, at, ncap),
+            `backtracker ${message}`
+          ).toEqual(want)
+        }
+        const matcherInput =
+          encoding === 'utf16' ? MatcherInput.utf16(text) : MatcherInput.utf8(bytes)
+        expect(
+          re.submatches(matcherInput, start, end, length, anchor, ncap / 2, lbState),
+          `dispatcher ${message}`
+        ).toEqual(want)
+      }
+    }
+    return checked
+  }
+
+  it.each([21, 22, 23])('random patterns and inputs (seed %i)', (seed) => {
+    const random = makeRandom(seed)
+    const generate = makePatternGenerator(random, ATOMS)
+    let checked = 0
+    for (let i = 0; i < 150; i++) {
+      // Every third pattern is anchored, which makes many of them one-pass programs
+      const pattern = i % 3 === 0 ? `^(?:${generate()})` : generate()
+      for (const longest of [false, true]) {
+        let re
+        try {
+          re = RE2.compileImpl(pattern, RE2Flags.PERL, longest)
+        } catch (e) {
+          skipInvalid(e)
+          continue
+        }
+        for (let k = 0; k < 3; k++) {
+          const text = makeText(random, TEXT_PIECES, 12)
+          checked += check(re, text, Utils.stringToUtf8ByteArray(text), false)
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(1000)
+  })
+
+  it('with lookbehinds, with and without a carried state', () => {
+    const random = makeRandom(24)
+    const generate = makePatternGenerator(random, ['a', 'b', 'x', '.', '[ab]', '\\b', '$', 'é'])
+    const lookbehinds = ['(?<=a)', '(?<!a)', '(?<=x.*)', '(?<!b[ab])', '(?<=é|b)', '']
+    let checked = 0
+    for (let i = 0; i < 200; i++) {
+      const pattern = random.pick(lookbehinds) + generate() + random.pick(lookbehinds)
+      let re
+      try {
+        re = RE2JS.compile(pattern, RE2JS.LOOKBEHINDS).re2()
+      } catch (e) {
+        skipInvalid(e)
+        continue
+      }
+      for (let k = 0; k < 3; k++) {
+        const text = makeText(random, ['a', 'b', 'x', ' ', 'é'], 16)
+        const bytes = Utils.stringToUtf8ByteArray(text)
+        checked += check(re, text, bytes, false)
+        checked += check(re, text, bytes, true)
+      }
+    }
+    expect(checked).toBeGreaterThan(1000)
   })
 })

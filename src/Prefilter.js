@@ -206,10 +206,14 @@ class Prefilter {
 }
 
 class PrefilterTree {
-  // build returns the prefilter for the (simplified) regexp re: the literal strings every match
-  // must contain, as a tree of EXACT, AND and OR nodes, already simplified. The regexp is walked
+  // build returns the prefilter for the regexp re: the literal strings every match must
+  // contain, as a tree of EXACT, AND and OR nodes, already simplified. The regexp is walked
   // bottom-up without recursion (see RegexpWalker); enter/child/leave are the handler, and each
   // AND or OR node is simplified as its children arrive.
+  //
+  // re is the regexp as parsed, before Simplify (see RE2.compileImpl): a counted repetition is
+  // one node here, and requires what its subexpression requires when it has to match at least
+  // once.
   static build(re) {
     if (!re) return new Prefilter(Prefilter.Type.NONE)
     return RegexpWalker.walk(re, PrefilterTree.WALKER)

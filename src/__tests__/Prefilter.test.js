@@ -1,6 +1,5 @@
 import { expect, describe, it } from 'vitest'
 import { Parser } from '../Parser.js'
-import { Simplify } from '../Simplify.js'
 import { PrefilterTree, Prefilter, AhoCorasick } from '../Prefilter.js'
 import { RE2Flags } from '../RE2Flags.js'
 import { RE2JS } from '../index.js'
@@ -24,12 +23,9 @@ const dumpPrefilter = (pf) => {
   }
 }
 
-const getPrefilterDump = (pattern, flags = RE2Flags.PERL) => {
-  let re = Parser.parse(pattern, flags)
-  re = Simplify.simplify(re)
-  const pf = PrefilterTree.build(re)
-  return dumpPrefilter(pf)
-}
+// The prefilter is built from the regexp as parsed, as RE2.compileImpl does
+const getPrefilterDump = (pattern, flags = RE2Flags.PERL) =>
+  dumpPrefilter(PrefilterTree.build(Parser.parse(pattern, flags)))
 
 describe('PrefilterTree.build AST Extraction', () => {
   const cases = [
@@ -47,7 +43,7 @@ describe('PrefilterTree.build AST Extraction', () => {
 
     // Nested AND / OR
     ['(foo|bar)baz', 'AND(OR(EXACT("foo"), EXACT("bar")), EXACT("baz"))'],
-    // "ba" is factored out by Simplify as a common prefix!
+    // "ba" is factored out by the parser as a common prefix!
     ['foo(bar|baz)qux', 'AND(EXACT("foo"), EXACT("ba"), EXACT("qux"))'],
 
     // Repetitions
@@ -77,7 +73,7 @@ describe('PrefilterTree.build AST Extraction', () => {
 
 describe('Prefilter Evaluation (UTF-16 & UTF-8)', () => {
   it('correctly evaluates EXACT filters', () => {
-    const pf = PrefilterTree.build(Simplify.simplify(Parser.parse('foo', RE2Flags.PERL)))
+    const pf = PrefilterTree.build(Parser.parse('foo', RE2Flags.PERL))
 
     // UTF-16
     expect(pf.eval(MachineInput.fromUTF16('bar foo baz'), 0)).toBe(true)
@@ -91,7 +87,7 @@ describe('Prefilter Evaluation (UTF-16 & UTF-8)', () => {
   })
 
   it('correctly evaluates AND filters', () => {
-    const pf = PrefilterTree.build(Simplify.simplify(Parser.parse('foo.*bar', RE2Flags.PERL)))
+    const pf = PrefilterTree.build(Parser.parse('foo.*bar', RE2Flags.PERL))
 
     const input1 = MachineInput.fromUTF16('foo and then bar')
     expect(pf.eval(input1, 0)).toBe(true)
@@ -101,7 +97,7 @@ describe('Prefilter Evaluation (UTF-16 & UTF-8)', () => {
   })
 
   it('correctly evaluates OR filters', () => {
-    const pf = PrefilterTree.build(Simplify.simplify(Parser.parse('foo|bar', RE2Flags.PERL)))
+    const pf = PrefilterTree.build(Parser.parse('foo|bar', RE2Flags.PERL))
 
     const input1 = MachineInput.fromUTF16('I have a bar')
     expect(pf.eval(input1, 0)).toBe(true)
@@ -134,7 +130,7 @@ describe('Engine Integration', () => {
 describe('Advanced Prefilter Evaluation', () => {
   it('handles complex AND/OR logic branches correctly', () => {
     // Expected AST: AND(OR("foo", "bar"), "baz")
-    const pf = PrefilterTree.build(Simplify.simplify(Parser.parse('(foo|bar)baz', RE2Flags.PERL)))
+    const pf = PrefilterTree.build(Parser.parse('(foo|bar)baz', RE2Flags.PERL))
 
     expect(pf.eval(MachineInput.fromUTF16('foobaz'), 0)).toBe(true)
     expect(pf.eval(MachineInput.fromUTF16('barbaz'), 0)).toBe(true)
@@ -144,7 +140,7 @@ describe('Advanced Prefilter Evaluation', () => {
   })
 
   it('evaluates emojis and multi-byte unicode safely', () => {
-    const pf = PrefilterTree.build(Simplify.simplify(Parser.parse('🚀.*🌕', RE2Flags.PERL)))
+    const pf = PrefilterTree.build(Parser.parse('🚀.*🌕', RE2Flags.PERL))
 
     // UTF-16
     expect(pf.eval(MachineInput.fromUTF16('To the 🚀 and then 🌕!'), 0)).toBe(true)
@@ -160,7 +156,7 @@ describe('Advanced Prefilter Evaluation', () => {
   })
 
   it('respects end boundaries on bounded input buffers', () => {
-    const pf = PrefilterTree.build(Simplify.simplify(Parser.parse('hidden', RE2Flags.PERL)))
+    const pf = PrefilterTree.build(Parser.parse('hidden', RE2Flags.PERL))
     const text = 'visible hidden'
 
     // Create an input bounded to only the first 7 characters ("visible")
@@ -180,7 +176,7 @@ describe('Prefilter Aho-Corasick Automaton', () => {
 
     // Build an OR prefilter that triggers AhoCorasick generation.
     // If the for...in loops are unguarded, this will crash the Trie builder.
-    const re = Simplify.simplify(Parser.parse('apple|banana|cherry', RE2Flags.PERL))
+    const re = Parser.parse('apple|banana|cherry', RE2Flags.PERL)
     let pf
 
     expect(() => {
@@ -196,7 +192,7 @@ describe('Prefilter Aho-Corasick Automaton', () => {
   })
 
   it('searches UTF-8 and UTF-16 simultaneously via AhoCorasick', () => {
-    const re = Simplify.simplify(Parser.parse('foo|bar|baz', RE2Flags.PERL))
+    const re = Parser.parse('foo|bar|baz', RE2Flags.PERL)
     const pf = PrefilterTree.build(re)
 
     // Ensure the AST simplified into the AhoCorasick optimization; automata are built on
@@ -260,8 +256,7 @@ describe('Prefilter Aho-Corasick Automaton', () => {
 })
 
 describe('Prefilter size and cost bounds', () => {
-  const build = (pattern) =>
-    PrefilterTree.build(Simplify.simplify(Parser.parse(pattern, RE2Flags.PERL)))
+  const build = (pattern) => PrefilterTree.build(Parser.parse(pattern, RE2Flags.PERL))
 
   it('keeps the first requirements of a long concatenation, up to the scan budget', () => {
     const literals = Array.from({ length: 100 }, (_, i) => `w${i}x`)
@@ -287,6 +282,53 @@ describe('Prefilter size and cost bounds', () => {
   it('stores each repeated literal requirement once', () => {
     const pf = build('x{1000}')
     expect(dumpPrefilter(pf)).toBe('EXACT("x")')
+  })
+
+  // Simplifying writes a{1000} out as a thousand copies of a. Built from that, the prefilter
+  // of this 10 KB pattern took 1.4 million visits and 800 MB of short-lived requirements.
+  it('is built from the regexp as written, not from its counted repetitions written out', () => {
+    const visits = (pattern) => {
+      const { leaf, enter } = PrefilterTree
+      let count = 0
+      PrefilterTree.leaf = (re) => {
+        count++
+        return leaf(re)
+      }
+      PrefilterTree.enter = (re) => {
+        count++
+        return enter(re)
+      }
+      try {
+        RE2JS.compile(pattern)
+      } finally {
+        Object.assign(PrefilterTree, { leaf, enter })
+      }
+      return count
+    }
+    // the concatenation, and a repetition and a literal for each of the 1390
+    expect(visits('a{1000}'.repeat(1390))).toBe(1 + 2 * 1390)
+    expect(visits('(?:(?:(?:ab){10}){10}){10}')).toBe(4)
+    expect(visits('(?:abc|abd){1000}'.repeat(100))).toBeLessThan(1000)
+    // no more visits than the pattern has characters, whatever it repeats
+    for (const pattern of ['(?:a?b+c*){1000}', '(?:(?:x|yz){30}w){30}', '\\d{3,1000}foo{2,}']) {
+      expect(visits(pattern.repeat(50))).toBeLessThanOrEqual(50 * pattern.length)
+    }
+  })
+
+  it('requires of a counted repetition what one copy requires', () => {
+    expect(getPrefilterDump('(?:foo){3,5}bar{2}')).toBe(
+      'AND(EXACT("foo"), EXACT("ba"), EXACT("r"))'
+    )
+    expect(getPrefilterDump('(?:foo|bar){2,}x')).toBe(getPrefilterDump('(?:foo|bar)x'))
+    expect(getPrefilterDump('(?:foo){1,1000}')).toBe('EXACT("foo")')
+    // nothing when it may match no times
+    expect(getPrefilterDump('(?:foo){0,3}')).toBe('NONE')
+    expect(getPrefilterDump('(?:foo){0}bar')).toBe('EXACT("bar")')
+    const re = RE2JS.compile('(?:foo\\d){2,3}bar')
+    expect(re.re2().prefilter).not.toBe(null)
+    expect(re.test('foo1foo2bar')).toBe(true)
+    expect(re.test('foo1bar')).toBe(false)
+    expect(re.test('foo1foo2baz')).toBe(false)
   })
 
   it('bounds the size of literal alternations', () => {

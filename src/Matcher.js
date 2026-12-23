@@ -143,8 +143,8 @@ class Matcher {
     // Have we found the submatches (groups) of the current match?
     // group[0], group[1] are set regardless.
     this.hasGroups = false
-    // The anchor flag to use when repeating the match to find subgroups.
-    this.anchorFlag = 0
+    // How the search that found the current match was anchored.
+    this.anchorFlag = RE2Flags.UNANCHORED
     return this
   }
 
@@ -296,24 +296,23 @@ class Matcher {
       return
     }
 
-    const end = this.matcherInputLength
-
-    const res = this.patternInput
+    // The match is known: only its own text is gone over again (see RE2.submatches).
+    const groups = this.patternInput
       .re2()
-      .matchMachineInput(
+      .submatches(
         this.matcherInput,
         this.groups[0],
-        end,
+        this.groups[1],
+        this.matcherInputLength,
         this.anchorFlag,
         1 + this.patternGroupCount,
         this.lookbehindState
       )
 
-    const ok = res[0]
-    if (!ok) {
+    if (groups === null) {
       throw new RE2JSGroupException('inconsistency in matching group data')
     }
-    this.groups = res[1]
+    this.groups = groups
     this.hasGroups = true
   }
 

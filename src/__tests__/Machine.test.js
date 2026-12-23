@@ -1,6 +1,8 @@
 import { expect, describe, it } from 'vitest'
 import { Machine } from '../Machine.js'
+import { MachineInput } from '../MachineInput.js'
 import { RE2 } from '../RE2.js'
+import { RE2Flags } from '../RE2Flags.js'
 import { RE2JS, RE2Set } from '../index.js'
 
 describe('Machine Sparse Array Queue', () => {
@@ -240,5 +242,149 @@ describe('Machine capture slots grow with the threads actually queued', () => {
     const ncap = 2 * 301
     expect(machine.q0.denseCaps.length % ncap).toBe(0)
     expect(machine.q0.denseCaps.length).toBeLessThanOrEqual(re.re2().numberOfInstructions() * ncap)
+  })
+})
+
+// A queue holds every instruction that a position reaches, and only some of them are threads:
+// the ones that wait for a character or report a match. Capture slots used to be laid out by
+// queue entry, so 64 KB of nested groups took 23 GB for a search over 99 characters.
+describe('Machine capture slots belong to threads, not to queue entries', () => {
+  it('needs no more slots than there are threads, however many instructions are queued', () => {
+    // four units of 250 nested groups: about 4,000 queued instructions for at most 5 threads
+    const unit = `${'('.repeat(250)}a${')*'.repeat(250)}`
+    const re = RE2JS.compile(unit.repeat(4))
+    const m = re.matcher('a'.repeat(40))
+    expect(m.find()).toBe(true)
+    // the first unit takes every a; its innermost group holds the last one
+    expect([m.start(250), m.end(250)]).toEqual([39, 40])
+    expect([m.start(1000), m.end(1000)]).toEqual([-1, -1])
+    const re2 = re.re2()
+    expect(re2.numberOfInstructions()).toBeGreaterThan(4000)
+    const ncap = 2 * (1 + re2.numberOfCapturingGroups())
+    const machine = re2.machinePool[0]
+    // the slots of 32 threads that a queue starts with were never outgrown
+    expect(machine.q0.denseCaps.length).toBe(32 * ncap)
+    expect(machine.q1.denseCaps.length).toBe(32 * ncap)
+  })
+
+  it('numbers the threads of a queue from 0 again after every position', () => {
+    const re = RE2JS.compile(`${'(a)|'.repeat(600)}(b)`)
+    const m = re.matcher('ab'.repeat(200))
+    let found = 0
+    while (m.find()) {
+      // every match is the first alternative, or the last one
+      expect(m.group(found % 2 === 0 ? 1 : 601), `match ${found}`).toBe(found % 2 === 0 ? 'a' : 'b')
+      found++
+    }
+    expect(found).toBe(400)
+    const re2 = re.re2()
+    const ncap = 2 * (1 + re2.numberOfCapturingGroups())
+    for (const machine of re2.machinePool) {
+      // 601 threads at a position, whatever the number of positions
+      expect(machine.q0.denseCaps.length).toBeLessThanOrEqual(2 * 602 * ncap)
+    }
+  })
+})
+
+// When a match has been found, its submatches are found by going over the match once more with
+// all capture slots. Go and re2j do that with an unanchored search from the start of the match:
+// every position starts another thread, each with a copy of all the slots, so n groups over a
+// match of n characters cost n cubed (2,000 groups: 7 s). RE2 goes over the match alone,
+// anchored; so does RE2.submatches.
+describe('the submatches of a match are found in the match alone', () => {
+  // What the engines do while fn runs: the NFA searches (where each starts, how it is anchored,
+  // where its input ends), the threads the NFA queues, and the characters that are read
+  const work = (fn) => {
+    const inputProto = Object.getPrototypeOf(MachineInput.fromUTF16(''))
+    const { match, add } = Machine.prototype
+    const { step } = inputProto
+    const seen = { searches: [], adds: 0, steps: 0 }
+    Machine.prototype.match = function (input, pos, anchor, lbState) {
+      seen.searches.push([pos, anchor, input.endPos()])
+      return match.call(this, input, pos, anchor, lbState)
+    }
+    Machine.prototype.add = function (...args) {
+      seen.adds++
+      return add.apply(this, args)
+    }
+    inputProto.step = function (pos) {
+      seen.steps++
+      return step.call(this, pos)
+    }
+    try {
+      fn()
+    } finally {
+      Object.assign(Machine.prototype, { match, add })
+      inputProto.step = step
+    }
+    return seen
+  }
+
+  it('runs one thread over a match that one path matches', () => {
+    for (const n of [300, 600]) {
+      const re = RE2JS.compile('(a)'.repeat(n))
+      const m = re.matcher(`${'a'.repeat(n)}!`)
+      expect(m.find()).toBe(true)
+      const seen = work(() => expect(m.group(n)).toBe('a'))
+      expect(seen.searches).toEqual([[0, RE2Flags.ANCHOR_POS, n]])
+      // one thread to start with, and one after each character
+      expect(seen.adds).toBe(n + 1)
+    }
+  })
+
+  it('starts where the match starts, also after the start of the input', () => {
+    const n = 300
+    const re = RE2JS.compile('(a)'.repeat(n))
+    const m = re.matcher(`${'b'.repeat(1000)}${'a'.repeat(n)}${'b'.repeat(1000)}`)
+    expect(m.find()).toBe(true)
+    const seen = work(() => expect([m.start(n), m.end(n)]).toEqual([1000 + n - 1, 1000 + n]))
+    expect(seen.searches).toEqual([[1000, RE2Flags.ANCHOR_POS, 1000 + n]])
+    expect(seen.adds).toBe(n + 1)
+  })
+
+  it('does not read past the end of the match', () => {
+    // (a*)b runs to the end of the input before (a) is taken; the submatches need one character
+    for (const input of ['a'.repeat(5000), new TextEncoder().encode('a'.repeat(5000))]) {
+      const m = RE2JS.compile('(a*)b|(a)').matcher(input)
+      expect(m.find()).toBe(true)
+      const seen = work(() => expect([m.start(1), m.start(2), m.end(2)]).toEqual([-1, 0, 1]))
+      expect(seen.steps).toBeLessThan(10)
+    }
+  })
+
+  it('still drops the threads that a match makes pointless', () => {
+    // Every alternative matches anywhere. The first one wins as soon as it has matched and
+    // the other 300 are dropped; a search that also had to end where the input ends would
+    // carry them all to the end.
+    const re = RE2JS.compile(`${'.*(a)*|'.repeat(300)}z`)
+    const text = 'a'.repeat(200)
+    const m = re.matcher(text)
+    expect(m.find()).toBe(true)
+    const seen = work(() =>
+      expect([m.group(0), m.group(1), m.group(300)]).toEqual([text, null, null])
+    )
+    expect(seen.searches).toEqual([[0, RE2Flags.ANCHOR_POS, 200]])
+    expect(seen.adds).toBeLessThan(4 * text.length)
+  })
+
+  it('searches again as it did for a match that had to be all of the text', () => {
+    // (a)... matches a prefix; only the second alternative matches everything
+    const re = RE2JS.compile(`${'(a)'.repeat(300)}|(${'a'.repeat(300)}b)`)
+    const m = re.matcher(`${'a'.repeat(300)}b`)
+    expect(m.matches()).toBe(true)
+    const seen = work(() => expect([m.start(300), m.start(301), m.end(301)]).toEqual([-1, 0, 301]))
+    expect(seen.searches).toEqual([[0, RE2Flags.ANCHOR_BOTH, 301]])
+    // and the first alternative is what lookingAt() finds
+    const prefix = re.matcher(`${'a'.repeat(300)}b`)
+    expect(prefix.lookingAt()).toBe(true)
+    expect([prefix.start(300), prefix.end(300), prefix.start(301)]).toEqual([299, 300, -1])
+  })
+
+  it('goes over each match once in a loop over all matches', () => {
+    const re = RE2JS.compile('(a)(b)?')
+    const text = 'ab a '.repeat(2000)
+    const seen = work(() => expect(Array.from(re.matchAll(text))).toHaveLength(4000))
+    // the search and the submatches each read the text once, with a rune of lookahead
+    expect(seen.steps).toBeLessThan(6 * text.length)
   })
 })

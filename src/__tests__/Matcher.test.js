@@ -883,3 +883,80 @@ describe('index arguments must be integers', () => {
     expect(m.group(2)).toBe('b')
   })
 })
+
+// The submatches are looked for in the text of the match alone (RE2.submatches), but what
+// comes after the match still decides \b, $ and (?m)$ at its end.
+describe('groups of a match that is followed by more text', () => {
+  const groups = (pattern, input, flags = 0) => {
+    const m = RE2JS.compile(pattern, flags).matcher(input)
+    if (!m.find()) return null
+    const out = []
+    for (let i = 0; i <= m.groupCount(); i++)
+      out.push(m.start(i) < 0 ? null : [m.start(i), m.end(i)])
+    return out
+  }
+  const bytes = (s) => new TextEncoder().encode(s)
+  // An alternative that never matches here and makes the program too large for the
+  // backtracker, so that the NFA does the work
+  const viaNfa = (pattern) => `${pattern}|q{600}`
+
+  it.each([
+    // $ is not at the end of the match unless the text ends there
+    ['(a)$|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    ['(a)$|(a)', 'a', [[0, 1], [0, 1], null]],
+    ['(a)\\z|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    // \b and \B look at the character after the match
+    ['(a)\\b|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    ['(a)\\b|(a)', 'a b', [[0, 1], [0, 1], null]],
+    ['(a)\\b|(a)', 'a\u00e9', [[0, 1], [0, 1], null]],
+    ['(a)\\b|(a)', 'a\u{1F600}', [[0, 1], [0, 1], null]],
+    ['(a)\\B|(a)', 'ab', [[0, 1], [0, 1], null]],
+    ['(a)\\B|(a)', 'a b', [[0, 1], null, [0, 1]]],
+    // (?m)$ is before a newline
+    ['(?m)(a)$|(a)', 'a\nb', [[0, 1], [0, 1], null]],
+    ['(?m)(a)$|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    // an empty match at the start of the text
+    ['()\\b|(a)', 'ab', [[0, 0], [0, 0], null]],
+    ['()\\B|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    ['()$|(a)', 'ab', [[0, 1], null, [0, 1]]],
+    // and one at its end
+    [
+      'x()$',
+      'ax',
+      [
+        [1, 2],
+        [2, 2]
+      ]
+    ]
+  ])('%s on %j', (pattern, text, expected) => {
+    for (const input of [text, bytes(text)]) {
+      expect(groups(pattern, input)).toEqual(expected)
+      expect(groups(viaNfa(pattern), input)).toEqual(expected)
+    }
+  })
+
+  it('takes the alternative that ends where the match does', () => {
+    // matches() found (ab); (a) also matches at the start, but not all of the text
+    const whole = RE2JS.compile('(a)|(ab)').matcher('ab')
+    expect(whole.matches()).toBe(true)
+    expect([whole.group(1), whole.group(2)]).toEqual([null, 'ab'])
+    const prefix = RE2JS.compile('(a)|(ab)').matcher('ab')
+    expect(prefix.lookingAt()).toBe(true)
+    expect([prefix.group(1), prefix.group(2)]).toEqual(['a', null])
+    // the longest match, and its first way of matching
+    const longest = RE2JS.compile('(a|ab)(c|bcd)?', RE2JS.LONGEST_MATCH).matcher('abcd')
+    expect(longest.find()).toBe(true)
+    expect([longest.group(0), longest.group(1), longest.group(2)]).toEqual(['abcd', 'a', 'bcd'])
+  })
+
+  it('finds the groups of a match that starts later, with lookbehinds too', () => {
+    expect(groups('(b)|(ab)', 'aab')).toEqual([[1, 3], null, [1, 3]])
+    expect(groups(viaNfa('(b)|(ab)'), 'aab')).toEqual([[1, 3], null, [1, 3]])
+    const re = RE2JS.compile('(?<=a)(b)|(?<!a)(c)', RE2JS.LOOKBEHINDS)
+    expect(Array.from(re.matchAll('abcacb c'), (m) => [m.index, m[1], m[2]])).toEqual([
+      [1, 'b', undefined],
+      [2, undefined, 'c'],
+      [7, undefined, 'c']
+    ])
+  })
+})
