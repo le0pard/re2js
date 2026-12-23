@@ -1515,18 +1515,18 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@sveltejs/adapter-static@npm:^4.0.1":
-  version: 4.0.1
-  resolution: "@sveltejs/adapter-static@npm:4.0.1"
+"@sveltejs/adapter-static@npm:^4.0.2":
+  version: 4.0.2
+  resolution: "@sveltejs/adapter-static@npm:4.0.2"
   peerDependencies:
     "@sveltejs/kit": ^3.0.0-next.0
-  checksum: 10/bad6e6de2ecc5e77e5298013f6601d1fd07f24a3276ee1c1d717d5f0095e6044f3ad6d0a75821269e98a507dc306c742f31a7c9556fb948db1bc050437d2dc9d
+  checksum: 10/41b571cde583de387527d0436964b0a1a148247d8b8fe2d1fe76999f8ed0f98937079a25254e435cbd962fa360f2f8233b1afaedcc1835ac256d9e2c7216cf10
   languageName: node
   linkType: hard
 
-"@sveltejs/kit@npm:^3.5.3":
-  version: 3.5.3
-  resolution: "@sveltejs/kit@npm:3.5.3"
+"@sveltejs/kit@npm:^3.7.0":
+  version: 3.7.0
+  resolution: "@sveltejs/kit@npm:3.7.0"
   dependencies:
     "@jridgewell/trace-mapping": "npm:^0.3.31"
     "@rolldown/pluginutils": "npm:^1.0.1"
@@ -1550,7 +1550,7 @@ __metadata:
       optional: true
   bin:
     svelte-kit: svelte-kit.js
-  checksum: 10/bb83fe071beeae9a2dcb2882d60785181d3043339f7dddee7b1e0b8a8c058cb34b5c370cfb437746eab66331fb07685c9e8c79996f3c8630955df59764c9dadb
+  checksum: 10/62b79fe7c75c37f5133db7030530c7332ba1f93143e59b81a80086002c2fcb74f6a46baeb7277e2b60fa2b6db9135f1f35794318acd84730ea0b0fc61f9ece6e
   languageName: node
   linkType: hard
 
@@ -4421,10 +4421,10 @@ __metadata:
   languageName: node
   linkType: hard
 
-"re2js@npm:^2.12.0":
-  version: 2.12.0
-  resolution: "re2js@npm:2.12.0"
-  checksum: 10/50f87cb72fc71ad31a67f8b540cec687f7acfb2ddf5b20f06049988e2b54996bbd61cd81962cfe1d7da572e86afdd491e96495ca758271a54f2c17356c821b48
+"re2js@npm:^2.13.0":
+  version: 2.13.0
+  resolution: "re2js@npm:2.13.0"
+  checksum: 10/d08bd3e83d6ef15932c7a6efb955c0a985a89af079e7e65ed0cde7996b3a1f5e576e6888fca277dcfe8370a228e03c90c5197314ade9eebf980d850f678cfc5d
   languageName: node
   linkType: hard
 
@@ -4433,8 +4433,8 @@ __metadata:
   resolution: "re2js@workspace:."
   dependencies:
     "@picocss/pico": "npm:^2.1.1"
-    "@sveltejs/adapter-static": "npm:^4.0.1"
-    "@sveltejs/kit": "npm:^3.5.3"
+    "@sveltejs/adapter-static": "npm:^4.0.2"
+    "@sveltejs/kit": "npm:^3.7.0"
     "@sveltejs/vite-plugin-svelte": "npm:^7.4.0"
     "@types/cookie": "npm:^1.0.0"
     "@yarnpkg/pnpify": "npm:^4.1.8"
@@ -4447,9 +4447,9 @@ __metadata:
     postcss-import: "npm:^17.0.1"
     postcss-load-config: "npm:^6.0.1"
     postcss-preset-env: "npm:^11.6.3"
-    re2js: "npm:^2.12.0"
+    re2js: "npm:^2.13.0"
     svelte: "npm:^5.63.0"
-    svelte-check: "npm:^4.8.1"
+    svelte-check: "npm:^4.8.2"
     svelte-preprocess: "npm:^6.0.6"
     typescript: "npm:^6.0.3"
     vite: "npm:^8.4.5"
@@ -4798,9 +4798,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"svelte-check@npm:^4.8.1":
-  version: 4.8.1
-  resolution: "svelte-check@npm:4.8.1"
+"svelte-check@npm:^4.8.2":
+  version: 4.8.2
+  resolution: "svelte-check@npm:4.8.2"
   dependencies:
     "@jridgewell/trace-mapping": "npm:^0.3.25"
     "@sveltejs/load-config": "npm:^0.2.4"
@@ -4813,7 +4813,7 @@ __metadata:
     typescript: ^5.0.0 || ^6.0.0 || ^7.1.0
   bin:
     svelte-check: bin/svelte-check
-  checksum: 10/408fc69e4cb4d6909da721a48fd1e28677e011f4aff7ce92b4ec7047a501461b05aac21f1cfb400f0fcac77414540a0211b857927f46c37f254099f488ae80cd
+  checksum: 10/d179626f49587e14a1736c15074bef1364a849186a85cf2213804e399a98981e5d3db237d345291333c19d7c9fe2916b9b1d9e971049d651895458058e49b4b9
   languageName: node
   linkType: hard
 
