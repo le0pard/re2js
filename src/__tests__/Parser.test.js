@@ -1496,3 +1496,92 @@ describe('Parser - Lookbehinds', () => {
     expect(parserNested.calcSize(reNested)).toBe(9)
   })
 })
+
+// At a "[:" inside a class Go, RE2 and re2j look for ":]" in the whole rest of the pattern.
+// When there is none, each of those searches runs to the end and the "[:" is two literal
+// characters, so [[:a[:a[:a...] cost the square of its length: 29 s for 256 KB. The parser now
+// keeps what a search found (Parser.posixClassEnd).
+describe('POSIX class names are found without searching the pattern again', () => {
+  // The searches for ":]" that fn makes: how many, and how many characters they went over
+  const searches = (fn) => {
+    const original = String.prototype.indexOf
+    const seen = { calls: 0, scanned: 0 }
+    String.prototype.indexOf = function (needle, from = 0) {
+      const found = original.call(this, needle, from)
+      if (needle === ':]') {
+        seen.calls++
+        seen.scanned += (found < 0 ? this.length : found + 2) - from
+      }
+      return found
+    }
+    try {
+      fn()
+    } finally {
+      String.prototype.indexOf = original
+    }
+    return seen
+  }
+  const parse = (pattern) => Parser.parse(pattern, RE2Flags.PERL)
+
+  it('searches once when no ":]" follows', () => {
+    const pattern = `[${'[:a'.repeat(20000)}]`
+    let re = null
+    const seen = searches(() => {
+      re = parse(pattern)
+    })
+    expect(seen.calls).toBe(1)
+    expect(seen.scanned).toBeLessThanOrEqual(pattern.length)
+    expect(dumpRegexp(re)).toEqual(dumpRegexp(parse('[\\[:a]')))
+  })
+
+  it('searches once in many classes when no ":]" follows', () => {
+    const pattern = '[[:a]'.repeat(20000)
+    const seen = searches(() => parse(pattern))
+    expect(seen.calls).toBe(1)
+    expect(seen.scanned).toBeLessThanOrEqual(pattern.length)
+  })
+
+  it('goes over the pattern once when it is full of names', () => {
+    const pattern = `[${'[:alpha:][:^digit:]'.repeat(5000)}]x[${'[:a'.repeat(5000)}]`
+    let re = null
+    const seen = searches(() => {
+      re = parse(pattern)
+    })
+    expect(seen.calls).toBe(10001) // one for each name, and one that finds no more
+    expect(seen.scanned).toBeLessThanOrEqual(pattern.length)
+    expect(dumpRegexp(re)).toEqual(dumpRegexp(parse('[[:alpha:][:^digit:]]x[\\[:a]')))
+  })
+
+  it('still takes everything up to the next ":]" as the name', () => {
+    // as in Go: the name runs to the first ":]", wherever that is
+    expect(() => parse('[[:a][[:alpha:]]')).toThrow(
+      'error parsing regexp: invalid character class range: `[:a][[:alpha:]`'
+    )
+    expect(() => parse('[[:foo:]]')).toThrow('invalid character class range: `[:foo:]`')
+    expect(() => parse(`[${'[:a'.repeat(1000)}:]]`)).toThrow(
+      `invalid character class range: \`${'[:a'.repeat(1000)}:]\``
+    )
+    // after a name, a "[:" with no ":]" behind it is two characters again
+    expect(dumpRegexp(parse('[[:alpha:][:a]x'))).toEqual(dumpRegexp(parse('[[:alpha:]\\[:a]x')))
+    expect(() => parse('[[:alpha:][:a]x:]')).toThrow('invalid character class range: `[:a]x:]`')
+  })
+
+  it('answers for any position, in any order, what a search from there would', () => {
+    // A fixed seed: the test is the same on every run and machine
+    let seed = 20261223
+    const random = (n) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff
+      return seed % n
+    }
+    for (let round = 0; round < 300; round++) {
+      let pattern = ''
+      const length = random(60)
+      for (let i = 0; i < length; i++) pattern += ':]:[a]'[random(round % 3 === 0 ? 7 : 5)]
+      const parser = new Parser(pattern, RE2Flags.PERL)
+      for (let i = 0; i < 40; i++) {
+        const pos = random(length + 1)
+        expect(parser.posixClassEnd(pos), `${pattern} from ${pos}`).toBe(pattern.indexOf(':]', pos))
+      }
+    }
+  })
+})

@@ -590,6 +590,10 @@ class Parser {
     this.size = null // regexp compiled size, for size limit check
     this.nlb = 0 // Number of lookbehinds seen
     this.groupDepth = 0 // number of groups that are open, for the nesting limit
+    // What posixClassEnd() knows: posixEnd is where the first ":]" at or after posixFrom is,
+    // or -1 if there is none. posixFrom is -1 until the pattern has been searched.
+    this.posixFrom = -1
+    this.posixEnd = -1
   }
 
   // Allocate a Regexp, from the free list if possible.
@@ -2160,6 +2164,33 @@ class Parser {
     return true
   }
 
+  // Returns the position of the first ":]" at or after |pos| in the pattern, or -1.
+  //
+  // Go, RE2 and re2j search the rest of the pattern each time they are at a "[:" inside a
+  // class. When no ":]" follows, every one of those searches runs to the end of the pattern and
+  // the "[:" is then taken as two literal characters, so a class like [[:a[:a[:a...] costs the
+  // square of its length. The answer for one position is also the answer for every position up
+  // to the ":]" that was found (for every later position, if there is none), so it is kept and
+  // the pattern is searched once.
+  posixClassEnd(pos) {
+    const str = this.wholeRegexp
+    if (this.posixFrom < 0 || (this.posixEnd >= 0 && pos > this.posixEnd)) {
+      // Nothing is known yet, or |pos| is past the ":]" that was found.
+      this.posixEnd = str.indexOf(':]', pos)
+    } else if (pos < this.posixFrom) {
+      // Before the part that was searched: only the gap can hold an earlier ":]". It may end
+      // on the first character of the searched part.
+      const i = str.substring(pos, this.posixFrom + 1).indexOf(':]')
+      if (i >= 0) {
+        this.posixEnd = pos + i
+      }
+    } else {
+      return this.posixEnd
+    }
+    this.posixFrom = pos
+    return this.posixEnd
+  }
+
   // parseNamedClass parses a leading POSIX named character class like
   // [:alnum:] from the beginning of t.  If one is present, it appends the
   // characters to cc, advances the iterator, and returns true.
@@ -2168,13 +2199,13 @@ class Parser {
   // On misparse, returns false; t.pos() is undefined.
   parseNamedClass(t, cc) {
     // (Go precondition check deleted.)
-    const cls = t.rest()
-    const i = cls.indexOf(':]')
-    if (i < 0) {
+    const start = t.pos()
+    const end = this.posixClassEnd(start)
+    if (end < 0) {
       return false
     }
 
-    const name = cls.substring(0, i + 2) // "[:alnum:]"
+    const name = this.wholeRegexp.substring(start, end + 2) // "[:alnum:]"
     t.skipString(name)
     const g = POSIX_GROUPS.has(name) ? POSIX_GROUPS.get(name) : null
     if (g === null) {
