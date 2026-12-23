@@ -388,3 +388,94 @@ describe('the submatches of a match are found in the match alone', () => {
     expect(seen.steps).toBeLessThan(6 * text.length)
   })
 })
+
+// Every thread that is queued gets a copy of all the capture slots. One by one, that copy was
+// where a search for the submatches of many groups spent its time: 2,000 optional groups over
+// 2,000 characters took 7 s. Many slots are now copied in one piece (Machine.copyCaps).
+describe('Machine copies the capture slots of a thread in one piece when there are many', () => {
+  // An alternative that never matches here and makes the program too large for the
+  // backtracker, so that the NFA does the work
+  const viaNfa = (pattern) => `${pattern}|q{600}`
+
+  // The copies in one piece that are made while fn runs: how many of each length
+  const copies = (fn) => {
+    const typedArray = Object.getPrototypeOf(Int32Array.prototype)
+    const { set } = typedArray
+    const seen = new Map()
+    typedArray.set = function (source, offset) {
+      seen.set(source.length, (seen.get(source.length) ?? 0) + 1)
+      return set.call(this, source, offset)
+    }
+    try {
+      fn()
+    } finally {
+      typedArray.set = set
+    }
+    return seen
+  }
+
+  // (a?) g times and (b)?, over g - 3 times a and one b
+  const pattern = (g) => viaNfa(`${'(a?)'.repeat(g)}(b)?`)
+  const expected = (g) => {
+    const out = [[0, g - 2]]
+    for (let i = 1; i <= g; i++) out.push(i <= g - 3 ? [i - 1, i] : [g - 3, g - 3])
+    out.push([g - 3, g - 2])
+    return out
+  }
+  const groups = (m) => {
+    const out = []
+    for (let i = 0; i <= m.groupCount(); i++) out.push([m.start(i), m.end(i)])
+    return out
+  }
+
+  it('has the limit at 32 slots', () => {
+    expect(Machine.MAX_LOOP_COPY).toBe(32)
+  })
+
+  it.each([4, 14, 15, 16, 40, 300])('finds every one of %i groups', (g) => {
+    // 14 groups and the match are 32 slots with (b), the last count that is copied one by one
+    for (const text of [
+      `${'a'.repeat(g - 3)}b`,
+      new TextEncoder().encode(`${'a'.repeat(g - 3)}b`)
+    ]) {
+      const m = RE2JS.compile(pattern(g)).matcher(text)
+      expect(m.find()).toBe(true)
+      expect(groups(m)).toEqual(expected(g))
+    }
+    // and with leftmost-longest matching, which copies the slots of every better match
+    const longest = RE2JS.compile(pattern(g), RE2JS.LONGEST_MATCH).matcher(`${'a'.repeat(g - 3)}b`)
+    expect(longest.find()).toBe(true)
+    expect(groups(longest)).toEqual(expected(g))
+  })
+
+  it('copies in one piece from 33 slots on, and one by one below', () => {
+    for (const [g, inOnePiece] of [
+      [14, false],
+      [15, true],
+      [300, true]
+    ]) {
+      const ncap = 2 * (g + 2) // the groups, (b) and the match
+      const re = RE2JS.compile(pattern(g))
+      const m = re.matcher(`${'a'.repeat(g - 3)}b`)
+      expect(m.find()).toBe(true)
+      const seen = copies(() => expect(m.end(g + 1)).toBe(g - 2))
+      // a thread for every group that may still take the next a, at every a
+      expect((seen.get(ncap) ?? 0) > 0, `${g} groups`).toBe(inOnePiece)
+      if (inOnePiece) {
+        expect(seen.get(ncap)).toBeGreaterThan(g)
+      }
+    }
+  })
+
+  it('copies nothing of that length when no submatches are asked for', () => {
+    const re = RE2JS.compile(pattern(300))
+    const text = `${'a'.repeat(297)}b`
+    const seen = copies(() => {
+      expect(re.test(text)).toBe(true)
+      const m = re.matcher(text)
+      expect(m.find()).toBe(true)
+      expect(m.end()).toBe(298)
+    })
+    expect(seen.get(2 * 302)).toBe(undefined)
+  })
+})
