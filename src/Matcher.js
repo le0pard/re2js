@@ -138,6 +138,22 @@ class Matcher {
    * @returns {Matcher} the {@code Matcher} itself, for chained method calls
    */
   reset() {
+    // Also what the prefilter has found in the input: a caller that has changed a byte array
+    // in place and resets the Matcher gets a search of what is there now. A find(start) keeps
+    // it (see rewind), or a loop of them would look through the input afresh every time.
+    if (this.prefilterState !== null) {
+      this.prefilterState.reset()
+    }
+    return this.rewind()
+  }
+
+  /**
+   * Rewinds the input and discards the match information, as reset() does, but keeps what is
+   * known about the input.
+   * @returns {Matcher}
+   * @private
+   */
+  rewind() {
     // The input length in UTF16 codes.
     /** @type {number} */
     this.matcherInputLength = this.matcherInput.length()
@@ -179,13 +195,12 @@ class Matcher {
     } else {
       this.lookbehindState = this.patternInput.re2().createLookbehindState()
     }
-    // So is what the prefilter has found.
+    // So is what the prefilter has found (kept from the second search of an input on, see
+    // genMatch).
     if (this.prefilterState !== null) {
       this.prefilterState.reset()
-    } else {
-      this.prefilterState = this.patternInput.re2().createPrefilterState()
     }
-    this.reset()
+    this.rewind()
     return this
   }
 
@@ -197,6 +212,8 @@ class Matcher {
    */
   start(group = 0) {
     if (Utils.isString(group)) {
+      // the string inside a String object, whatever its toString() says
+      group = Utils.toText(group)
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -216,6 +233,8 @@ class Matcher {
    */
   end(group = 0) {
     if (Utils.isString(group)) {
+      // the string inside a String object, whatever its toString() says
+      group = Utils.toText(group)
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -248,6 +267,8 @@ class Matcher {
    */
   group(group = 0) {
     if (Utils.isString(group)) {
+      // the string inside a String object, whatever its toString() says
+      group = Utils.toText(group)
       const groupInt = this.namedGroups[group]
       if (!Number.isFinite(groupInt)) {
         throw new RE2JSGroupException(`group '${group}' not found`)
@@ -362,7 +383,7 @@ class Matcher {
       if (!Number.isInteger(start) || start < 0 || start > this.matcherInputLength) {
         throw new RE2JSGroupException(`start index out of bounds: ${Utils.describe(start)}`)
       }
-      this.reset()
+      this.rewind()
       return this.genMatch(start, 0)
     }
     // no start
@@ -396,6 +417,12 @@ class Matcher {
    * @private
    */
   genMatch(startByte, anchor) {
+    // A search from the start of the input asks the prefilter without a memory (RE2.
+    // executeEngine), and most Matchers search once. The memory is made for the first search
+    // that begins later: the second of a loop, or a find(start).
+    if (startByte > 0 && this.prefilterState === null) {
+      this.prefilterState = this.patternInput.re2().createPrefilterState()
+    }
     const res = this.patternInput
       .re2()
       .matchMachineInput(
@@ -459,8 +486,11 @@ class Matcher {
    * @private
    */
   appendReplacement(replacement, javaMode = false) {
-    Utils.checkString(replacement, 'The replacement')
-    replacement = Utils.toText(replacement)
+    // replace() has checked the replacement already, once for all the matches
+    if (typeof replacement !== 'string') {
+      Utils.checkString(replacement, 'The replacement')
+      replacement = Utils.toText(replacement)
+    }
     let res = ''
     const s = this.start()
     const e = this.end()

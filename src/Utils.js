@@ -99,6 +99,16 @@ class Utils {
     }
   }
 
+  // Throws unless |input| is a string, where UTF-16 text is asked for. A byte array is text to
+  // match too, but as UTF-8 (MatcherInput.utf8); taken for a string here it was searched as
+  // the string of its numbers.
+  static checkStringInput(input) {
+    Utils.checkInput(input)
+    if (!Utils.isString(input)) {
+      throw new TypeError('The input must be a string here, not a byte array (bytes are UTF-8)')
+    }
+  }
+
   // Throws unless |input| is text to match: a string, or UTF-8 bytes (see isByteArray)
   static checkInput(input) {
     if (!Utils.isString(input) && !Utils.isByteArray(input)) {
@@ -113,8 +123,36 @@ class Utils {
   // re2j reads the signed bytes of Java). Every part of the engines then sees the same bytes:
   // read where they were used, a number outside 0..255 was a byte to one part and not to
   // another, and "abc" was not found in [120, 353, 98, 99].
+  /**
+   * @param {Uint8Array|number[]|null} input
+   * @returns {Uint8Array|null}
+   */
   static toBytes(input) {
-    return Array.isArray(input) ? Uint8Array.from(input) : input
+    if (!Array.isArray(input)) {
+      return input
+    }
+    // Refused before it is copied, not after. The copy is made with a loop: Uint8Array.from()
+    // takes about 17 bytes for each element of an array with holes while it works, which is
+    // gigabytes for an array that is mostly holes.
+    Utils.checkLength(input.length)
+    const bytes = new Uint8Array(input.length)
+    for (let i = 0; i < input.length; i++) {
+      const value = input[i]
+      bytes[i] = typeof value === 'number' ? value : Utils.toByte(value, i)
+    }
+    return bytes
+  }
+
+  // The number that an element of a byte array stands for when it is not a number: a hole is
+  // 0, '98' is 98, as a Uint8Array would take them. What cannot be a number is refused by name.
+  static toByte(value, index) {
+    try {
+      return Number(value)
+    } catch {
+      throw new TypeError(
+        `A byte array holds numbers: the element at ${index} is ${Utils.typeName(value)}`
+      )
+    }
   }
 
   // The text of a string that is given as a pattern or as input. A String object

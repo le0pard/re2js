@@ -112,7 +112,7 @@ class TranslateRegExpString {
       return data
     }
     // a String object is translated like the string it holds
-    data = String(data)
+    data = Utils.toText(data)
 
     let result = ''
     let changed = false

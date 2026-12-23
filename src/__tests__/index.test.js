@@ -1636,19 +1636,71 @@ describe('a plain array of numbers is read as bytes', () => {
   })
 
   it('reads the array once for all the searches of a Matcher', () => {
-    const original = Uint8Array.from
+    const original = Utils.toBytes
     let conversions = 0
-    Uint8Array.from = function (...args) {
-      if (Array.isArray(args[0])) conversions++
-      return original.apply(this, args)
+    Utils.toBytes = function (input) {
+      if (Array.isArray(input)) conversions++
+      return original.call(this, input)
     }
     try {
       const numbers = Array.from({ length: 300 }, (_, i) => (i % 3 === 0 ? 97 : 32))
       expect(Array.from(RE2JS.compile('(a)').matchAll(numbers))).toHaveLength(100)
     } finally {
-      Uint8Array.from = original
+      Utils.toBytes = original
     }
     expect(conversions).toBe(1)
+  })
+
+  it('takes an array with holes for what it is, without the cost of a full one', () => {
+    // read with a loop: Uint8Array.from() took gigabytes for an array that is mostly holes
+    const original = Uint8Array.from
+    let calls = 0
+    Uint8Array.from = function (...args) {
+      calls++
+      return original.apply(this, args)
+    }
+    const sparse = []
+    sparse[50000] = 97
+    let found = null
+    try {
+      found = RE2JS.compile('\\x00a').exec(sparse)
+    } finally {
+      Uint8Array.from = original
+    }
+    expect(found.index).toBe(49999)
+    expect(calls).toBe(0)
+    expect(RE2JS.compile('^\\x00{3}$').test(new Array(3))).toBe(true)
+  })
+
+  it('reads an element that is not a number as the number it stands for', () => {
+    expect(RE2JS.compile('^ab$').test([97n, '98'])).toBe(true)
+    expect(RE2JS.compile('^a\\x00b$').test([97, {}, 98])).toBe(true)
+    for (const call of [
+      () => RE2JS.compile('a').test([97, Symbol('s')]),
+      () => RE2JS.compile('a').matcher([Symbol('s')]),
+      () =>
+        RE2JS.compile('a').test([
+          {
+            valueOf: () => {
+              throw new Error('no')
+            }
+          }
+        ])
+    ]) {
+      expect(call).toThrow(TypeError)
+      expect(call).toThrow(/^A byte array holds numbers: the element at \d is /)
+    }
+  })
+
+  it('is refused before it is copied when it is too long', () => {
+    const original = Utils.MAX_INPUT_LENGTH
+    Utils.MAX_INPUT_LENGTH = 4
+    try {
+      expect(() => Utils.toBytes([1, 2, 3, 4, 5])).toThrow(RangeError)
+      expect(Utils.toBytes([1, 2, 3, 4])).toEqual(new Uint8Array([1, 2, 3, 4]))
+    } finally {
+      Utils.MAX_INPUT_LENGTH = original
+    }
   })
 
   it('hands back the array it was given, and takes frozen ones', () => {
@@ -1995,5 +2047,93 @@ describe('objects that only claim to be a string or a byte array', () => {
   it.skipIf(!hasOtherRealm)('a String object from another realm is still a string', () => {
     expect(RE2JS.compile('a').test(evalInOtherRealm('new String("xa")'))).toBe(true)
     expect(RE2JS.compile(evalInOtherRealm('new String("a")')).pattern()).toBe('a')
+  })
+})
+
+// What the last audit of the entry points found
+describe('strings and bytes are not taken for each other', () => {
+  it('a byte array is not UTF-16 text', () => {
+    for (const bytes of [new Uint8Array([97]), [97]]) {
+      expect(() => MatcherInput.utf16(bytes)).toThrow(TypeError)
+      expect(() => MatcherInput.utf16(bytes)).toThrow(
+        'The input must be a string here, not a byte array'
+      )
+      expect(() => MachineInput.fromUTF16(bytes)).toThrow(
+        'The input must be a string here, not a byte array'
+      )
+    }
+    expect(() => MatcherInput.utf16(123)).toThrow(/input must be a string or a byte array/)
+    expect(() => MatcherInput.utf8(123)).toThrow(/input must be a string or a byte array/)
+    expect(RE2JS.compile('a').matcher(MatcherInput.utf8('xa')).find()).toBe(true)
+  })
+
+  it('a String object is read by the string inside wherever it is given', () => {
+    const odd = (text, shown) => Object.assign(new String(text), { toString: () => shown })
+    const m = RE2JS.compile('(?P<x>a)(?P<y>b)').matcher('ab')
+    expect(m.find()).toBe(true)
+    expect([m.group(odd('x', 'y')), m.start(odd('x', 'y')), m.end(odd('x', 'y'))]).toEqual([
+      'a',
+      0,
+      1
+    ])
+    expect(() => m.group(odd('nope', 'x'))).toThrow("group 'nope' not found")
+    expect(RE2JS.translateRegExp(odd('(?<n>a)', 'zzz'))).toBe('(?P<n>a)')
+    expect(
+      RE2JS.compile('^a$')
+        .matcher(MatcherInput.utf8(odd('a', 'zzz')))
+        .find()
+    ).toBe(true)
+    const thrower = Object.assign(new String('x'), {
+      toString: () => {
+        throw new Error('no')
+      }
+    })
+    expect(m.group(thrower)).toBe('a')
+  })
+})
+
+// What the prefilter has found in an input is kept by the Matcher. reset() forgets it; a
+// search from a later position and a search from position 0 alone do not need it.
+describe('a Matcher and what its prefilter remembers', () => {
+  it('reset() reads a byte array again that was changed in place', () => {
+    const bytes = new TextEncoder().encode('xxxxxxxx')
+    const m = RE2JS.compile('ab[cd]').matcher(bytes)
+    expect(m.find()).toBe(false)
+    expect(m.find(1)).toBe(false)
+    bytes.set(new TextEncoder().encode('abc'), 2)
+    expect(m.reset().find()).toBe(true)
+    expect(m.start()).toBe(2)
+  })
+
+  it('keeps it over find(start), which rewinds', () => {
+    const re = RE2JS.compile('(?:https?|ftp)://\\S+|www\\.\\S+')
+    const text = 'www.example.com '.repeat(500)
+    const original = String.prototype.indexOf
+    let scanned = 0
+    String.prototype.indexOf = function (needle, from = 0) {
+      const found = original.call(this, needle, from)
+      scanned += (found < 0 ? this.length : found + needle.length) - from
+      return found
+    }
+    const m = re.matcher(text)
+    let found = 0
+    try {
+      for (let pos = 0; m.find(pos); pos = m.end()) found++
+    } finally {
+      String.prototype.indexOf = original
+    }
+    expect(found).toBe(500)
+    expect(scanned).toBeLessThan(8 * text.length)
+  })
+
+  it('is not made for a single search', () => {
+    const re = RE2JS.compile('foo.*bar|baz')
+    const once = re.matcher('xx baz yy baz')
+    expect(once.find()).toBe(true)
+    expect(once.prefilterState).toBe(null)
+    expect(once.find()).toBe(true)
+    expect(once.prefilterState).not.toBe(null)
+    expect(once.find()).toBe(false)
+    expect(RE2JS.compile('a+').matcher('aa a').prefilterState).toBe(null)
   })
 })

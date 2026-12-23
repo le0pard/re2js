@@ -697,7 +697,7 @@ try {
 
 ### Input
 
-The text to search is a string, or UTF-8 bytes: a `Uint8Array` (a Node.js `Buffer` is one) or a plain array of numbers. A plain array is copied into bytes once, each number as a `Uint8Array` would hold it (modulo 256, so the signed byte `-61` is `0xC3`); a `Uint8Array` is read in place and must not change while a `Matcher` or a `matchAll()` loop is using it. Positions in bytes are 32-bit integers, so at most 2,147,483,647 bytes can be searched; a longer input throws a `RangeError`.
+The text to search is a string, or UTF-8 bytes: a `Uint8Array` (a Node.js `Buffer` is one) or a plain array of numbers. A plain array is copied into bytes once, each number as a `Uint8Array` would hold it (modulo 256, so the signed byte `-61` is `0xC3`); a `Uint8Array` is read in place and must not change while a `Matcher` or a `matchAll()` loop is using it (after a change, `reset()` makes a `Matcher` read it afresh). Positions in bytes are 32-bit integers, so at most 2,147,483,647 bytes can be searched; a longer input throws a `RangeError`.
 
 An argument of the wrong kind throws a `TypeError` that names it (a pattern, an input, a replacement or a text to quote that is not a string, a `split()` limit that is not an integer), and flags that are not a combination of the flags throw `RE2JSFlagsException`.
 

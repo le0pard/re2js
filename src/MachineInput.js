@@ -350,7 +350,7 @@ class MachineInput {
   }
 
   static fromUTF16(charSequence, start = 0, end = void 0, contextEnd = void 0) {
-    Utils.checkInput(charSequence)
+    Utils.checkStringInput(charSequence)
     charSequence = Utils.toText(charSequence)
     end = end ?? charSequence.length
     return new MachineUTF16Input(charSequence, start, end, contextEnd ?? end)

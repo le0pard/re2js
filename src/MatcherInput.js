@@ -55,6 +55,7 @@ class Utf8MatcherInput extends MatcherInputBase {
     // What the caller gave: handed back where the input is handed back (a replacer function)
     this.given = bytes
     // A plain array of numbers is read once, here: every search of a Matcher gets the bytes
+    /** @type {Uint8Array|null} */
     this.bytes = Utils.toBytes(bytes)
     if (this.bytes !== null) {
       Utils.checkLength(this.bytes.length)
@@ -79,7 +80,7 @@ class Utf8MatcherInput extends MatcherInputBase {
 
   /**
    *
-   * @returns {Uint8Array|number[]|null}
+   * @returns {Uint8Array|null} the bytes that are searched
    */
   asBytes() {
     return this.bytes
@@ -141,7 +142,7 @@ class MatcherInput {
    * @returns {Utf16MatcherInput}
    */
   static utf16(charSequence) {
-    Utils.checkInput(charSequence)
+    Utils.checkStringInput(charSequence)
     return new Utf16MatcherInput(Utils.toText(charSequence))
   }
 
@@ -150,11 +151,12 @@ class MatcherInput {
    * @returns {Utf8MatcherInput}
    */
   static utf8(input) {
+    Utils.checkInput(input)
     if (Utils.isByteArray(input)) {
       return new Utf8MatcherInput(input)
     }
 
-    return new Utf8MatcherInput(Utils.stringToUtf8ByteArray(input))
+    return new Utf8MatcherInput(Utils.stringToUtf8ByteArray(Utils.toText(input)))
   }
 }
 
