@@ -1647,7 +1647,8 @@ class Parser {
             break
           }
           default:
-            re.subs = re.subs.slice(1, re.subs.length)
+            // in place, see removeLeadingRegexp
+            re.subs.shift()
             break
         }
       }
@@ -1684,7 +1685,11 @@ class Parser {
       if (reuse) {
         this.reuse(re.subs[0])
       }
-      re.subs = re.subs.slice(1, re.subs.length)
+      // In Go: re.Sub = re.Sub[:copy(re.Sub, re.Sub[1:])]
+      // Like Go, this removes it from the storage in place. factor does it once per level to every
+      // alternative, so a new array each time would allocate levels x length for .x|..x|...x|...
+      // and leave it all to the garbage collector. Nothing else refers to this storage.
+      re.subs.shift()
       switch (re.subs.length) {
         case 0: {
           re.op = Regexp.Op.EMPTY_MATCH
