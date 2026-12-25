@@ -103,10 +103,26 @@ class CharClass {
     return array
   }
 
+  // isClean() reports whether every range in the first |len| elements of |r| begins after the
+  // one before it, with a gap. cleanClass() changes nothing in such a list: sorting would move
+  // nothing and merging would join nothing.
+  static isClean(r, len) {
+    for (let i = 2; i < len; i += 2) {
+      if (r[i] <= r[i - 2] || r[i] <= r[i - 1] + 1) {
+        return false
+      }
+    }
+    return true
+  }
+
   // cleanClass() sorts the ranges (pairs of elements) of this CharClass,
   // merges them, and eliminates duplicates.
   cleanClass() {
-    if (this.len < 4) {
+    // A list that is clean already is left alone. Most are: the parser cleans a class when it
+    // closes it and again when the alternation around it ends (Parser.cleanAlt), and a Unicode
+    // table arrives sorted. Go sorts such a list in place for the price of a pass over it;
+    // here a sort allocates the order and a copy of the list.
+    if (this.len < 4 || CharClass.isClean(this.r, this.len)) {
       return this
     }
     // Sort by lo increasing, hi decreasing to break ties.

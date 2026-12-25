@@ -762,6 +762,43 @@ describe('cost of factoring', () => {
     expect(literal.op).toBe(Regexp.Op.EMPTY_MATCH)
   })
 
+  it('shortens a concatenation without copying what is left of it', () => {
+    const parser = new Parser('', RE2Flags.PERL)
+    const concat = Parser.parse('.a.b.', RE2Flags.PERL)
+    const storage = concat.subs
+
+    expect(parser.removeLeadingRegexp(concat, true)).toBe(concat)
+    expect(dumpRegexp(concat)).toEqual('cat{lit{a}dnl{}lit{b}dnl{}}')
+    expect(concat.subs).toBe(storage)
+
+    expect(parser.removeLeadingString(concat, 1)).toBe(concat)
+    expect(dumpRegexp(concat)).toEqual('cat{dnl{}lit{b}dnl{}}')
+    expect(concat.subs).toBe(storage)
+  })
+
+  it.each([
+    ['dots', '.'],
+    ['classes', '[ab]'],
+    ['literals between dots', 'a.']
+  ])('copies no more than the length of the pattern: %s', (_name, piece) => {
+    // piece x|piece piece x|...: a level per alternative, each removes a piece from all the
+    // alternatives that are left. Copying the rest of them was cubic in their number.
+    const pattern = Array.from({ length: 200 }, (_, i) => `${piece.repeat(i + 1)}x`).join('|')
+    const { slice } = Array.prototype
+    let copied = 0
+    Array.prototype.slice = function (...args) {
+      const result = slice.apply(this, args)
+      copied += result.length
+      return result
+    }
+    try {
+      Parser.parse(pattern, RE2Flags.PERL)
+    } finally {
+      Array.prototype.slice = slice
+    }
+    expect(copied).toBeLessThan(4 * pattern.length)
+  })
+
   it('keeps a shortened literal usable by the rest of the parser', () => {
     // The literal left after factoring is appended to (maybeConcat), merged into a class
     // (round 3) and compared (round 2 of an enclosing alternation).

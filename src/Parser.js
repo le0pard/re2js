@@ -1179,7 +1179,12 @@ class Parser {
   // cleanAlt cleans re for eventual inclusion in an alternation.
   cleanAlt(re) {
     if (re.op === Regexp.Op.CHAR_CLASS) {
-      re.runes = new CharClass(Array.from(re.runes)).cleanClass().toArray()
+      // In Go: re.Rune = cleanClass(&re.Rune), in place. A class that parseClass() closed is
+      // clean and final already, so it is kept as it is; one that grew by merging the
+      // alternatives before it (mergeCharClass) is cleaned and made final here.
+      if (!(re.runes instanceof Int32Array) || !CharClass.isClean(re.runes, re.runes.length)) {
+        re.runes = new CharClass(Array.from(re.runes)).cleanClass().toArray()
+      }
       if (re.runes.length === 2 && re.runes[0] === 0 && re.runes[1] === Unicode.MAX_RUNE) {
         re.runes = new Int32Array(0)
         re.op = Regexp.Op.ANY_CHAR
@@ -1647,7 +1652,8 @@ class Parser {
             break
           }
           default:
-            re.subs = re.subs.slice(1, re.subs.length)
+            // in place, see removeLeadingRegexp
+            re.subs.shift()
             break
         }
       }
@@ -1684,7 +1690,11 @@ class Parser {
       if (reuse) {
         this.reuse(re.subs[0])
       }
-      re.subs = re.subs.slice(1, re.subs.length)
+      // In Go: re.Sub = re.Sub[:copy(re.Sub, re.Sub[1:])]
+      // Like Go, this removes it from the storage in place. factor does it once per level to every
+      // alternative, so a new array each time would allocate levels x length for .x|..x|...x|...
+      // and leave it all to the garbage collector. Nothing else refers to this storage.
+      re.subs.shift()
       switch (re.subs.length) {
         case 0: {
           re.op = Regexp.Op.EMPTY_MATCH

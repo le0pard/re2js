@@ -8,6 +8,7 @@ import { Utils } from '../Utils.js'
 import { codePoint } from '../__utils__/chars.js'
 import { RE2JS } from '../index.js'
 import { Parser } from '../Parser.js'
+import { Regexp } from '../Regexp.js'
 import { dumpRegexp } from '../__utils__/parser.js'
 
 describe('.cleanClass', () => {
@@ -498,6 +499,241 @@ describe('CharClass.sortRanges and cleanClass on large or adversarial input', ()
     expect(grown).toBe(backing)
     expect(grown).toEqual([1, 2, 5, 6])
     expect(Array.from(new CharClass(grown).appendRange(9, 9).toArray())).toEqual([1, 2, 5, 6, 9, 9])
+  })
+})
+
+// toArray() gives the defined part of the list as an Int32Array. A list that is clean already
+// is not sorted again, and the parser keeps the runes of a class that is clean and final.
+describe('.toArray', () => {
+  // The items the array operations that copy hand out while fn runs
+  const copiedBy = (fn) => {
+    const { slice, concat } = Array.prototype
+    const { from } = Array
+    let copied = 0
+    Array.prototype.slice = function (...args) {
+      const result = slice.apply(this, args)
+      copied += result.length
+      return result
+    }
+    Array.prototype.concat = function (...args) {
+      const result = concat.apply(this, args)
+      copied += result.length
+      return result
+    }
+    Array.from = function (...args) {
+      const result = from.apply(this, args)
+      copied += result.length
+      return result
+    }
+    try {
+      fn()
+    } finally {
+      Array.prototype.slice = slice
+      Array.prototype.concat = concat
+      Array.from = from
+    }
+    return copied
+  }
+
+  it('gives the defined part of a list that is shorter than its storage', () => {
+    const storage = [30, 40, 10, 20, 15, 35, 50, 60]
+    const cc = new CharClass(storage).cleanClass()
+    expect(cc.len).toBe(4)
+    expect(storage).toHaveLength(8)
+
+    const runes = cc.toArray()
+    expect(runes).toBeInstanceOf(Int32Array)
+    expect(Array.from(runes)).toEqual([10, 40, 50, 60])
+    // the storage of the builder is left as it was
+    expect(cc.r).toBe(storage)
+    expect(storage).toHaveLength(8)
+    expect(cc.len).toBe(4)
+  })
+
+  it('gives an empty array for a class that became empty', () => {
+    const cc = new CharClass([0, Unicode.MAX_RUNE]).negateClass()
+    expect(cc.len).toBe(0)
+    const runes = cc.toArray()
+    expect(runes).toBeInstanceOf(Int32Array)
+    expect(runes).toHaveLength(0)
+  })
+
+  it.each([
+    ['as long as its storage', [1, 2, 5, 6], (cc) => cc],
+    ['shorter than its storage', [5, 6, 1, 2, 1, 2], (cc) => cc.cleanClass()]
+  ])('gives a copy of a list that is %s', (_name, storage, prepare) => {
+    const cc = prepare(new CharClass(storage))
+    const runes = cc.toArray()
+    expect(Array.from(runes)).toEqual([1, 2, 5, 6])
+    // what the builder does next does not reach the array that was handed out
+    cc.appendRange(9, 9).negateClass()
+    storage[0] = 77
+    expect(Array.from(runes)).toEqual([1, 2, 5, 6])
+    // nor does a change of that array reach the builder
+    const again = cc.toArray()
+    runes[0] = 99
+    expect(cc.toArray()).toEqual(again)
+  })
+
+  it('gives a view of the defined part of a typed list', () => {
+    const storage = Int32Array.of(5, 6, 1, 2, 1, 2)
+    const runes = new CharClass(storage).cleanClass().toArray()
+    expect(Array.from(runes)).toEqual([1, 2, 5, 6])
+    expect(runes.buffer).toBe(storage.buffer)
+    expect(new CharClass(storage).toArray()).toBe(storage)
+  })
+
+  it('does not sort or copy a list that is clean already', () => {
+    const letters = Array.from(Parser.parse('\\pL', RE2Flags.PERL).runes)
+    const cc = new CharClass(letters)
+    const { sort } = Array.prototype
+    let sorts = 0
+    Array.prototype.sort = function (...args) {
+      sorts++
+      return sort.apply(this, args)
+    }
+    let copied
+    try {
+      copied = copiedBy(() => cc.cleanClass())
+    } finally {
+      Array.prototype.sort = sort
+    }
+    expect(sorts).toBe(0)
+    expect(copied).toBe(0)
+    expect(cc.len).toBe(letters.length)
+    expect(cc.r).toBe(letters)
+  })
+
+  it.each([
+    ['one class', '[^\\pL]'],
+    ['classes in a concatenation', '[\\pL][^\\pN]\\pL[\\p{Greek}x]'],
+    ['classes in groups', '([\\pL])(?:[^\\pN](\\pL))']
+  ])('copies the runes of a parsed class no more than once: %s', (_name, pattern) => {
+    // A class is cleaned when it is closed and looked at again when the alternation around it
+    // ends. It used to be copied to a plain array, sorted (a copy more) and copied back there.
+    const runes = (re) =>
+      (re.op === Regexp.Op.CHAR_CLASS ? re.runes.length : 0) +
+      (re.subs ?? []).reduce((sum, sub) => sum + runes(sub), 0)
+    let re
+    const copied = copiedBy(() => (re = Parser.parse(pattern, RE2Flags.PERL)))
+    expect(runes(re)).toBeGreaterThan(300)
+    // a few ranges that do need sorting, and never the tables themselves
+    expect(8 * copied).toBeLessThanOrEqual(runes(re))
+  })
+})
+
+describe('CharClass.isClean', () => {
+  it.each([
+    [[], true],
+    [[5, 5], true],
+    [[9, 3], true],
+    [[1, 2, 4, 5], true],
+    [[1, 2, 4, 5, 7, 0x10ffff], true],
+    // abuts, overlaps, repeats
+    [[1, 2, 3, 5], false],
+    [[1, 4, 3, 5], false],
+    [[1, 2, 1, 2], false],
+    // out of order
+    [[4, 5, 1, 2], false],
+    [[1, 2, 7, 8, 4, 5], false],
+    // an inverted range before one that begins after its end but not after its start
+    [[9, 3, 6, 7], false],
+    // inverted ranges that begin at the same rune: sorting would swap them
+    [[9, 2, 9, 3], false]
+  ])('%j is clean: %s', (ranges, expected) => {
+    expect(CharClass.isClean(ranges, ranges.length)).toBe(expected)
+    expect(CharClass.isClean(Int32Array.from(ranges), ranges.length)).toBe(expected)
+  })
+
+  it('looks only at the defined part', () => {
+    expect(CharClass.isClean([1, 2, 4, 5, 0, 0], 4)).toBe(true)
+    expect(CharClass.isClean([1, 2, 4, 5, 0, 0], 6)).toBe(false)
+  })
+
+  it('says of every list what sorting and merging it would say', () => {
+    // The reference is the cleaning itself, done without the shortcut
+    const clean = (ranges) => {
+      const pairs = []
+      for (let i = 0; i < ranges.length; i += 2) {
+        pairs.push([ranges[i], ranges[i + 1]])
+      }
+      pairs.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+      const out = []
+      for (const [lo, hi] of pairs) {
+        if (out.length > 0 && lo <= out[out.length - 1] + 1) {
+          out[out.length - 1] = Math.max(out[out.length - 1], hi)
+        } else {
+          out.push(lo, hi)
+        }
+      }
+      return out
+    }
+    let seed = 7
+    const next = (n) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff
+      return seed % n
+    }
+    let cleanSeen = 0
+    for (let round = 0; round < 20000; round++) {
+      const ranges = []
+      const count = next(5)
+      let at = 0
+      for (let i = 0; i < count; i++) {
+        // mostly increasing, so that clean lists come up often
+        const lo = next(6) === 0 ? next(30) : at + next(4)
+        const hi = lo + next(3)
+        ranges.push(lo, hi)
+        at = hi + 1
+      }
+      const want = clean(ranges)
+      const isClean = CharClass.isClean(ranges, ranges.length)
+      expect(isClean, JSON.stringify(ranges)).toBe(JSON.stringify(want) === JSON.stringify(ranges))
+      cleanSeen += isClean ? 1 : 0
+      expect(
+        Array.from(new CharClass(ranges.slice()).cleanClass().toArray()),
+        JSON.stringify(ranges)
+      ).toEqual(want)
+    }
+    expect(cleanSeen).toBeGreaterThan(2000)
+    expect(cleanSeen).toBeLessThan(18000)
+  })
+})
+
+describe('Parser.cleanAlt', () => {
+  it('keeps the runes of a class that is clean and final', () => {
+    const parser = new Parser('', RE2Flags.PERL)
+    const re = Parser.parse('[^\\pL]', RE2Flags.PERL)
+    const runes = re.runes
+    parser.cleanAlt(re)
+    expect(re.runes).toBe(runes)
+    expect(re.op).toBe(Regexp.Op.CHAR_CLASS)
+  })
+
+  it('cleans a class that is not, whatever holds it', () => {
+    const parser = new Parser('', RE2Flags.PERL)
+    for (const runes of [Int32Array.of(5, 6, 1, 2, 2, 4), [5, 6, 1, 2, 2, 4], [1, 2, 5, 6]]) {
+      const re = new Regexp(Regexp.Op.CHAR_CLASS)
+      re.runes = runes
+      parser.cleanAlt(re)
+      expect(re.runes).toBeInstanceOf(Int32Array)
+      expect(Array.from(re.runes)).toEqual(runes.length === 4 ? [1, 2, 5, 6] : [1, 6])
+    }
+  })
+
+  it('still turns a clean class of everything into the any-character operators', () => {
+    const parser = new Parser('', RE2Flags.PERL)
+    const any = new Regexp(Regexp.Op.CHAR_CLASS)
+    any.runes = Int32Array.of(0, Unicode.MAX_RUNE)
+    parser.cleanAlt(any)
+    expect(any.op).toBe(Regexp.Op.ANY_CHAR)
+    const notNl = new Regexp(Regexp.Op.CHAR_CLASS)
+    notNl.runes = Int32Array.of(0, 9, 11, Unicode.MAX_RUNE)
+    parser.cleanAlt(notNl)
+    expect(notNl.op).toBe(Regexp.Op.ANY_CHAR_NOT_NL)
+    // and through the parser
+    expect(dumpRegexp(Parser.parse('[^\\n]|x', RE2Flags.PERL))).toEqual(
+      dumpRegexp(Parser.parse('(?-s:.)|x', RE2Flags.PERL))
+    )
   })
 })
 
